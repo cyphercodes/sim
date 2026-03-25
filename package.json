@@ -21,6 +21,8 @@
     "lint:helm": "helm lint ./helm/sim --strict --values ./helm/sim/test/values-lint.yaml",
     "lint:all": "turbo run lint && bun run lint:helm",
     "check": "turbo run format:check",
+    "mothership:generate": "bun run scripts/sync-mothership-stream-contract.ts",
+    "mothership:check": "bun run scripts/sync-mothership-stream-contract.ts --check",
     "prepare": "bun husky",
     "type-check": "turbo run type-check",
     "release": "bun run scripts/create-single-release.ts"
