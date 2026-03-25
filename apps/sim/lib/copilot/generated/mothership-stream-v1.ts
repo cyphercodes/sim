@@ -1,89 +1,165 @@
 // AUTO-GENERATED FILE. DO NOT EDIT.
-// Source: copilot/copilot/contracts/mothership-stream-v1.contract.json
+//
 
-export const MOTHERSHIP_STREAM_V1_SCHEMA_VERSION = 1 as const
-export const MOTHERSHIP_STREAM_V1_CONTRACT_NAME = 'mothership-stream-v1' as const
-
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1EventType".
+ */
 export type MothershipStreamV1EventType =
-  | 'session'
-  | 'text'
-  | 'tool'
-  | 'span'
-  | 'resource'
-  | 'run'
-  | 'error'
-  | 'complete'
-export type MothershipStreamV1SessionKind = 'trace' | 'chat' | 'title' | 'start'
-export type MothershipStreamV1TextChannel = 'assistant' | 'thinking'
-export type MothershipStreamV1ToolExecutor = 'go' | 'sim' | 'client'
-export type MothershipStreamV1ToolMode = 'sync' | 'async'
-export type MothershipStreamV1ToolPhase = 'call' | 'result'
-export type MothershipStreamV1ToolOutcome =
-  | 'success'
-  | 'error'
-  | 'cancelled'
-  | 'skipped'
-  | 'rejected'
+  | "session"
+  | "text"
+  | "tool"
+  | "span"
+  | "resource"
+  | "run"
+  | "error"
+  | "complete";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1SessionKind".
+ */
+export type MothershipStreamV1SessionKind = "trace" | "chat" | "title" | "start";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1TextChannel".
+ */
+export type MothershipStreamV1TextChannel = "assistant" | "thinking";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolExecutor".
+ */
+export type MothershipStreamV1ToolExecutor = "go" | "sim" | "client";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolMode".
+ */
+export type MothershipStreamV1ToolMode = "sync" | "async";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolPhase".
+ */
+export type MothershipStreamV1ToolPhase = "call" | "result";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolOutcome".
+ */
+export type MothershipStreamV1ToolOutcome = "success" | "error" | "cancelled" | "skipped" | "rejected";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1AsyncToolRecordStatus".
+ */
 export type MothershipStreamV1AsyncToolRecordStatus =
-  | 'pending'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | 'delivered'
-export type MothershipStreamV1RunKind =
-  | 'checkpoint_pause'
-  | 'resumed'
-  | 'compaction_start'
-  | 'compaction_done'
-export type MothershipStreamV1SpanKind = 'subagent'
-export type MothershipStreamV1ResourceOp = 'upsert' | 'remove'
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "delivered";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1RunKind".
+ */
+export type MothershipStreamV1RunKind = "checkpoint_pause" | "resumed" | "compaction_start" | "compaction_done";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1SpanKind".
+ */
+export type MothershipStreamV1SpanKind = "subagent";
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ResourceOp".
+ */
+export type MothershipStreamV1ResourceOp = "upsert" | "remove";
 
-export interface MothershipStreamV1Scope {
-  lane: 'main' | 'subagent'
-  agentId?: string
-  parentToolCallId?: string
-}
-
+/**
+ * Shared execution-oriented mothership stream contract from Go to Sim.
+ */
 export interface MothershipStreamV1EventEnvelope {
-  v: typeof MOTHERSHIP_STREAM_V1_SCHEMA_VERSION
-  type: MothershipStreamV1EventType
-  seq: number
-  ts: string
-  stream: {
-    streamId: string
-    chatId?: string
-    cursor?: string
-  }
-  trace?: { requestId: string; spanId?: string }
-  scope?: MothershipStreamV1Scope
-  payload: Record<string, unknown>
+  v: 1;
+  type: MothershipStreamV1EventType;
+  seq: number;
+  ts: string;
+  stream: MothershipStreamV1StreamRef;
+  trace?: MothershipStreamV1Trace;
+  scope?: MothershipStreamV1StreamScope;
+  payload: {
+    [k: string]: unknown;
+  };
 }
-
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1StreamRef".
+ */
+export interface MothershipStreamV1StreamRef {
+  streamId: string;
+  chatId?: string;
+  cursor?: string;
+}
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1Trace".
+ */
+export interface MothershipStreamV1Trace {
+  requestId: string;
+  spanId?: string;
+}
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1StreamScope".
+ */
+export interface MothershipStreamV1StreamScope {
+  lane: "main" | "subagent";
+  agentId?: string;
+  parentToolCallId?: string;
+}
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1StreamCursor".
+ */
+export interface MothershipStreamV1StreamCursor {
+  streamId: string;
+  cursor: string;
+  seq: number;
+}
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolCallDescriptor".
+ */
 export interface MothershipStreamV1ToolCallDescriptor {
-  toolCallId: string
-  toolName: string
-  arguments: Record<string, unknown>
-  executor: MothershipStreamV1ToolExecutor
-  mode: MothershipStreamV1ToolMode
-  phase: MothershipStreamV1ToolPhase
-  requiresConfirmation?: boolean
+  toolCallId: string;
+  toolName: string;
+  arguments: {
+    [k: string]: unknown;
+  };
+  executor: MothershipStreamV1ToolExecutor;
+  mode: MothershipStreamV1ToolMode;
+  phase: MothershipStreamV1ToolPhase;
+  requiresConfirmation?: boolean;
 }
-
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ToolResultPayload".
+ */
 export interface MothershipStreamV1ToolResultPayload {
-  success: boolean
-  output?: unknown
-  error?: string
+  success: boolean;
+  output?: unknown;
+  error?: string;
 }
-
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ResumeToolResult".
+ */
 export interface MothershipStreamV1ResumeToolResult {
-  toolCallId: string
-  success: boolean
-  output?: unknown
-  error?: string
+  toolCallId: string;
+  success: boolean;
+  output?: unknown;
+  error?: string;
 }
-
+/**
+ * This interface was referenced by `MothershipStreamV1EventEnvelope`'s JSON-Schema
+ * via the `definition` "MothershipStreamV1ResumeRequest".
+ */
 export interface MothershipStreamV1ResumeRequest {
-  checkpointId: string
-  results: MothershipStreamV1ResumeToolResult[]
+  checkpointId: string;
+  results: MothershipStreamV1ResumeToolResult[];
 }
