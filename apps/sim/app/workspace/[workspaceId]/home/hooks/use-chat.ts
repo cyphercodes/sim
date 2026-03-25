@@ -8,11 +8,8 @@ import {
   markRunToolManuallyStopped,
   reportManualRunToolStop,
 } from '@/lib/copilot/client-sse/run-tool-execution'
-import {
-  COPILOT_CHAT_API_PATH,
-  COPILOT_CHAT_STREAM_API_PATH,
-  MOTHERSHIP_CHAT_API_PATH,
-} from '@/lib/copilot/constants'
+import { MOTHERSHIP_CHAT_API_PATH } from '@/lib/copilot/constants'
+import type { MothershipStreamV1EventEnvelope } from '@/lib/copilot/generated/mothership-stream-v1'
 import {
   extractResourcesFromToolResult,
   isResourceToolName,
@@ -23,8 +20,6 @@ import { getNextWorkflowColor } from '@/lib/workflows/colors'
 import { invalidateResourceQueries } from '@/app/workspace/[workspaceId]/home/components/mothership-view/components/resource-registry'
 import { deploymentKeys } from '@/hooks/queries/deployments'
 import {
-  fetchChatHistory,
-  type StreamSnapshot,
   type TaskChatHistory,
   type TaskStoredContentBlock,
   type TaskStoredFileAttachment,
@@ -50,8 +45,6 @@ import type {
   MothershipResource,
   MothershipResourceType,
   QueuedMessage,
-  SSEPayload,
-  SSEPayloadData,
   ToolCallStatus,
 } from '../types'
 
@@ -91,76 +84,6 @@ const STATE_TO_STATUS: Record<string, ToolCallStatus> = {
 const DEPLOY_TOOL_NAMES = new Set(['deploy_api', 'deploy_chat', 'deploy_mcp', 'redeploy'])
 const RECONNECT_TAIL_ERROR =
   'Live reconnect failed before the stream finished. The latest response may be incomplete.'
-const TERMINAL_STREAM_STATUSES = new Set(['complete', 'error', 'cancelled'])
-
-interface StreamEventEnvelope {
-  eventId: number
-  streamId: string
-  event: Record<string, unknown>
-}
-
-interface StreamBatchResponse {
-  success: boolean
-  events: StreamEventEnvelope[]
-  status: string
-}
-
-interface StreamTerminationResult {
-  sawStreamError: boolean
-  sawDoneEvent: boolean
-  lastEventId: number
-}
-
-interface StreamProcessingOptions {
-  expectedGen?: number
-  initialLastEventId?: number
-  preserveExistingState?: boolean
-}
-
-interface AttachToStreamOptions {
-  streamId: string
-  assistantId: string
-  expectedGen: number
-  snapshot?: StreamSnapshot | null
-  initialLastEventId?: number
-}
-
-interface AttachToStreamResult {
-  aborted: boolean
-  error: boolean
-}
-
-interface PendingStreamRecovery {
-  streamId: string
-  snapshot?: StreamSnapshot | null
-}
-
-function isTerminalStreamStatus(status?: string | null): boolean {
-  return Boolean(status && TERMINAL_STREAM_STATUSES.has(status))
-}
-
-function isActiveStreamConflictError(input: unknown): boolean {
-  if (typeof input !== 'string') return false
-  return input.includes('A response is already in progress for this chat')
-}
-
-function buildReplayStream(events: StreamEventEnvelope[]): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder()
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (events.length > 0) {
-        const payload = events
-          .map(
-            (entry) =>
-              `data: ${JSON.stringify({ ...entry.event, eventId: entry.eventId, streamId: entry.streamId })}\n\n`
-          )
-          .join('')
-        controller.enqueue(encoder.encode(payload))
-      }
-      controller.close()
-    },
-  })
-}
 
 function mapStoredBlock(block: TaskStoredContentBlock): ContentBlock {
   const mapped: ContentBlock = {
@@ -267,8 +190,37 @@ function mapStoredMessage(msg: TaskStoredMessage): ChatMessage {
 
 const logger = createLogger('useChat')
 
-function getPayloadData(payload: SSEPayload): SSEPayloadData | undefined {
-  return typeof payload.data === 'object' ? payload.data : undefined
+type StreamPayload = Record<string, unknown>
+
+type StreamToolUI = {
+  hidden?: boolean
+  title?: string
+  phaseLabel?: string
+  clientExecutable?: boolean
+}
+
+function asPayloadRecord(value: unknown): StreamPayload | undefined {
+  return value && typeof value === 'object' ? (value as StreamPayload) : undefined
+}
+
+function getPayloadData(event: MothershipStreamV1EventEnvelope): StreamPayload {
+  return asPayloadRecord(event.payload) ?? {}
+}
+
+function getToolUI(payload: StreamPayload): StreamToolUI | undefined {
+  const raw = asPayloadRecord(payload.ui)
+  if (!raw) {
+    return undefined
+  }
+
+  return {
+    ...(typeof raw.hidden === 'boolean' ? { hidden: raw.hidden } : {}),
+    ...(typeof raw.title === 'string' ? { title: raw.title } : {}),
+    ...(typeof raw.phaseLabel === 'string' ? { phaseLabel: raw.phaseLabel } : {}),
+    ...(typeof raw.clientExecutable === 'boolean'
+      ? { clientExecutable: raw.clientExecutable }
+      : {}),
+  }
 }
 
 /** Adds a workflow to the registry with a top-insertion sort order if it doesn't already exist. */
@@ -415,22 +367,15 @@ export function useChat(
   const [messageQueue, setMessageQueue] = useState<QueuedMessage[]>([])
   const messageQueueRef = useRef<QueuedMessage[]>([])
   messageQueueRef.current = messageQueue
-  const [pendingRecoveryMessage, setPendingRecoveryMessage] = useState<QueuedMessage | null>(null)
-  const pendingRecoveryMessageRef = useRef<QueuedMessage | null>(null)
-  pendingRecoveryMessageRef.current = pendingRecoveryMessage
 
   const sendMessageRef = useRef<UseChatReturn['sendMessage']>(async () => {})
   const processSSEStreamRef = useRef<
     (
       reader: ReadableStreamDefaultReader<Uint8Array>,
       assistantId: string,
-      options?: StreamProcessingOptions
-    ) => Promise<StreamTerminationResult>
-  >(async () => ({
-    sawStreamError: false,
-    sawDoneEvent: false,
-    lastEventId: 0,
-  }))
+      expectedGen?: number
+    ) => Promise<boolean>
+  >(async () => false)
   const finalizeRef = useRef<(options?: { error?: boolean }) => void>(() => {})
 
   const abortControllerRef = useRef<AbortController | null>(null)
@@ -442,12 +387,11 @@ export function useChat(
   const appliedChatIdRef = useRef<string | undefined>(undefined)
   const pendingUserMsgRef = useRef<{ id: string; content: string } | null>(null)
   const streamIdRef = useRef<string | undefined>(undefined)
-  const lastEventIdRef = useRef(0)
+  const lastCursorRef = useRef('0')
   const sendingRef = useRef(false)
   const streamGenRef = useRef(0)
   const streamingContentRef = useRef('')
   const streamingBlocksRef = useRef<ContentBlock[]>([])
-  const clientExecutionStartedRef = useRef<Set<string>>(new Set())
   const executionStream = useExecutionStream()
   const isHomePage = pathname.endsWith('/home')
 
@@ -505,10 +449,6 @@ export function useChat(
         abortControllerRef.current = null
         sendingRef.current = false
         setIsSending(false)
-        setIsReconnecting(false)
-        lastEventIdRef.current = 0
-        pendingRecoveryMessageRef.current = null
-        setPendingRecoveryMessage(null)
         if (abandonedChatId) {
           queryClient.invalidateQueries({ queryKey: taskKeys.detail(abandonedChatId) })
         }
@@ -519,6 +459,7 @@ export function useChat(
       }
     }
     chatIdRef.current = initialChatId
+    lastCursorRef.current = '0'
     setResolvedChatId(initialChatId)
     appliedChatIdRef.current = undefined
     setMessages([])
@@ -530,10 +471,6 @@ export function useChat(
     setStreamingFile(null)
     streamingFileRef.current = null
     setMessageQueue([])
-    lastEventIdRef.current = 0
-    clientExecutionStartedRef.current.clear()
-    pendingRecoveryMessageRef.current = null
-    setPendingRecoveryMessage(null)
   }, [initialChatId, queryClient])
 
   useEffect(() => {
@@ -541,6 +478,7 @@ export function useChat(
     if (!isHomePage || !chatIdRef.current) return
     streamGenRef.current++
     chatIdRef.current = undefined
+    lastCursorRef.current = '0'
     setResolvedChatId(undefined)
     appliedChatIdRef.current = undefined
     abortControllerRef.current = null
@@ -554,374 +492,134 @@ export function useChat(
     setStreamingFile(null)
     streamingFileRef.current = null
     setMessageQueue([])
-    lastEventIdRef.current = 0
-    clientExecutionStartedRef.current.clear()
-    pendingRecoveryMessageRef.current = null
-    setPendingRecoveryMessage(null)
   }, [isHomePage])
-
-  const fetchStreamBatch = useCallback(
-    async (
-      streamId: string,
-      fromEventId: number,
-      signal?: AbortSignal
-    ): Promise<StreamBatchResponse> => {
-      const response = await fetch(
-        `${COPILOT_CHAT_STREAM_API_PATH}?streamId=${encodeURIComponent(streamId)}&from=${fromEventId}&batch=true`,
-        { signal }
-      )
-
-      if (!response.ok) {
-        throw new Error(`Stream resume batch failed: ${response.status}`)
-      }
-
-      return response.json()
-    },
-    []
-  )
-
-  const attachToExistingStream = useCallback(
-    async ({
-      streamId,
-      assistantId,
-      expectedGen,
-      snapshot,
-      initialLastEventId = 0,
-    }: AttachToStreamOptions): Promise<AttachToStreamResult> => {
-      let latestEventId = initialLastEventId
-      let seedEvents = snapshot?.events ?? []
-      let streamStatus = snapshot?.status ?? 'unknown'
-      let attachAttempt = 0
-
-      setIsSending(true)
-      setIsReconnecting(true)
-      setError(null)
-
-      logger.info('Attaching to existing stream', {
-        streamId,
-        expectedGen,
-        initialLastEventId,
-        seedEventCount: seedEvents.length,
-        streamStatus,
-      })
-
-      try {
-        while (streamGenRef.current === expectedGen) {
-          if (seedEvents.length > 0) {
-            const replayResult = await processSSEStreamRef.current(
-              buildReplayStream(seedEvents).getReader(),
-              assistantId,
-              {
-                expectedGen,
-                initialLastEventId: latestEventId,
-                preserveExistingState: true,
-              }
-            )
-            latestEventId = Math.max(
-              replayResult.lastEventId,
-              seedEvents[seedEvents.length - 1]?.eventId ?? latestEventId
-            )
-            lastEventIdRef.current = latestEventId
-            seedEvents = []
-
-            if (replayResult.sawStreamError) {
-              logger.warn('Replay stream ended with error event', { streamId, latestEventId })
-              return { aborted: false, error: true }
-            }
-          }
-
-          if (isTerminalStreamStatus(streamStatus)) {
-            logger.info('Existing stream already reached terminal status', {
-              streamId,
-              latestEventId,
-              streamStatus,
-            })
-            if (streamStatus === 'error') {
-              setError(RECONNECT_TAIL_ERROR)
-            }
-            return { aborted: false, error: streamStatus === 'error' }
-          }
-
-          const activeAbortController = abortControllerRef.current
-          if (!activeAbortController) {
-            return { aborted: true, error: false }
-          }
-
-          logger.info('Opening live stream tail', {
-            streamId,
-            fromEventId: latestEventId,
-            attempt: attachAttempt,
-          })
-
-          const sseRes = await fetch(
-            `${COPILOT_CHAT_STREAM_API_PATH}?streamId=${encodeURIComponent(streamId)}&from=${latestEventId}`,
-            { signal: activeAbortController.signal }
-          )
-          if (!sseRes.ok || !sseRes.body) {
-            throw new Error(RECONNECT_TAIL_ERROR)
-          }
-
-          setIsReconnecting(false)
-
-          const liveResult = await processSSEStreamRef.current(
-            sseRes.body.getReader(),
-            assistantId,
-            {
-              expectedGen,
-              initialLastEventId: latestEventId,
-              preserveExistingState: true,
-            }
-          )
-          latestEventId = Math.max(latestEventId, liveResult.lastEventId)
-          lastEventIdRef.current = latestEventId
-
-          if (liveResult.sawStreamError) {
-            logger.warn('Live stream tail ended with error event', { streamId, latestEventId })
-            return { aborted: false, error: true }
-          }
-
-          attachAttempt += 1
-          setIsReconnecting(true)
-
-          logger.warn('Live stream ended without terminal event, fetching replay batch', {
-            streamId,
-            latestEventId,
-            attempt: attachAttempt,
-          })
-
-          const batch = await fetchStreamBatch(
-            streamId,
-            latestEventId,
-            activeAbortController.signal
-          )
-          seedEvents = batch.events
-          streamStatus = batch.status
-
-          if (batch.events.length > 0) {
-            latestEventId = batch.events[batch.events.length - 1].eventId
-            lastEventIdRef.current = latestEventId
-          }
-
-          logger.info('Fetched replay batch after non-terminal stream close', {
-            streamId,
-            latestEventId,
-            streamStatus,
-            eventCount: batch.events.length,
-            attempt: attachAttempt,
-          })
-
-          if (batch.events.length === 0 && !isTerminalStreamStatus(batch.status)) {
-            logger.info('No new replay events yet; reopening active stream tail', {
-              streamId,
-              latestEventId,
-              streamStatus,
-              attempt: attachAttempt,
-            })
-            if (activeAbortController.signal.aborted || streamGenRef.current !== expectedGen) {
-              return { aborted: true, error: false }
-            }
-          }
-        }
-
-        return { aborted: true, error: false }
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          return { aborted: true, error: false }
-        }
-
-        logger.warn('Failed to attach to existing stream', {
-          streamId,
-          latestEventId,
-          error: err instanceof Error ? err.message : String(err),
-        })
-        setError(err instanceof Error ? err.message : RECONNECT_TAIL_ERROR)
-        return { aborted: false, error: true }
-      } finally {
-        setIsReconnecting(false)
-      }
-    },
-    [fetchStreamBatch]
-  )
-
-  const applyChatHistorySnapshot = useCallback(
-    (history: TaskChatHistory, options?: { preserveActiveStreamingMessage?: boolean }) => {
-      const preserveActiveStreamingMessage = options?.preserveActiveStreamingMessage ?? false
-      const activeStreamId = history.activeStreamId
-      appliedChatIdRef.current = history.id
-
-      const mappedMessages = history.messages.map(mapStoredMessage)
-      const shouldPreserveActiveStreamingMessage =
-        preserveActiveStreamingMessage &&
-        sendingRef.current &&
-        Boolean(activeStreamId) &&
-        activeStreamId === streamIdRef.current
-
-      if (shouldPreserveActiveStreamingMessage) {
-        setMessages((prev) => {
-          const localStreamingAssistant = prev[prev.length - 1]
-          if (localStreamingAssistant?.role !== 'assistant') {
-            return mappedMessages
-          }
-
-          const nextMessages =
-            mappedMessages[mappedMessages.length - 1]?.role === 'assistant'
-              ? mappedMessages.slice(0, -1)
-              : mappedMessages
-
-          return [...nextMessages, localStreamingAssistant]
-        })
-      } else {
-        setMessages(mappedMessages)
-      }
-
-      if (history.resources.some((r) => r.id === 'streaming-file')) {
-        fetch('/api/copilot/chat/resources', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chatId: history.id,
-            resourceType: 'file',
-            resourceId: 'streaming-file',
-          }),
-        }).catch(() => {})
-      }
-
-      const persistedResources = history.resources.filter((r) => r.id !== 'streaming-file')
-      if (persistedResources.length > 0) {
-        setResources(persistedResources)
-        setActiveResourceId(persistedResources[persistedResources.length - 1].id)
-
-        for (const resource of persistedResources) {
-          if (resource.type !== 'workflow') continue
-          ensureWorkflowInRegistry(resource.id, resource.title, workspaceId)
-        }
-      } else if (history.resources.some((r) => r.id === 'streaming-file')) {
-        setResources([])
-        setActiveResourceId(null)
-      }
-    },
-    [workspaceId]
-  )
-
-  const preparePendingStreamRecovery = useCallback(
-    async (chatId: string): Promise<PendingStreamRecovery | null> => {
-      const latestHistory = await fetchChatHistory(chatId)
-      queryClient.setQueryData(taskKeys.detail(chatId), latestHistory)
-      applyChatHistorySnapshot(latestHistory)
-
-      if (!latestHistory.activeStreamId) {
-        return null
-      }
-
-      return {
-        streamId: latestHistory.activeStreamId,
-        snapshot: latestHistory.streamSnapshot,
-      }
-    },
-    [applyChatHistorySnapshot, queryClient]
-  )
 
   useEffect(() => {
     if (!chatHistory || appliedChatIdRef.current === chatHistory.id) return
 
     const activeStreamId = chatHistory.activeStreamId
-    const snapshot = chatHistory.streamSnapshot
-    applyChatHistorySnapshot(chatHistory, { preserveActiveStreamingMessage: true })
+    appliedChatIdRef.current = chatHistory.id
+    const mappedMessages = chatHistory.messages.map(mapStoredMessage)
+    const shouldPreserveActiveStreamingMessage =
+      sendingRef.current && Boolean(activeStreamId) && activeStreamId === streamIdRef.current
+
+    if (shouldPreserveActiveStreamingMessage) {
+      setMessages((prev) => {
+        const localStreamingAssistant = prev[prev.length - 1]
+        if (localStreamingAssistant?.role !== 'assistant') {
+          return mappedMessages
+        }
+
+        const nextMessages =
+          mappedMessages[mappedMessages.length - 1]?.role === 'assistant'
+            ? mappedMessages.slice(0, -1)
+            : mappedMessages
+
+        return [...nextMessages, localStreamingAssistant]
+      })
+    } else {
+      setMessages(mappedMessages)
+    }
+
+    if (chatHistory.resources.some((r) => r.id === 'streaming-file')) {
+      fetch('/api/copilot/chat/resources', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId: chatHistory.id,
+          resourceType: 'file',
+          resourceId: 'streaming-file',
+        }),
+      }).catch(() => {})
+    }
+
+    const persistedResources = chatHistory.resources.filter((r) => r.id !== 'streaming-file')
+    if (persistedResources.length > 0) {
+      setResources(persistedResources)
+      setActiveResourceId(persistedResources[persistedResources.length - 1].id)
+
+      for (const resource of persistedResources) {
+        if (resource.type !== 'workflow') continue
+        ensureWorkflowInRegistry(resource.id, resource.title, workspaceId)
+      }
+    } else if (chatHistory.resources.some((r) => r.id === 'streaming-file')) {
+      setResources([])
+      setActiveResourceId(null)
+    }
 
     if (activeStreamId && !sendingRef.current) {
       const gen = ++streamGenRef.current
       const abortController = new AbortController()
       abortControllerRef.current = abortController
       streamIdRef.current = activeStreamId
-      lastEventIdRef.current = snapshot?.events?.[snapshot.events.length - 1]?.eventId ?? 0
       sendingRef.current = true
-      streamingContentRef.current = ''
-      streamingBlocksRef.current = []
-      clientExecutionStartedRef.current.clear()
+      setIsReconnecting(true)
 
       const assistantId = crypto.randomUUID()
 
       const reconnect = async () => {
+        let reconnectFailed = false
         try {
-          const result = await attachToExistingStream({
-            streamId: activeStreamId,
+          setIsSending(true)
+          setIsReconnecting(false)
+          const resumeAfter = lastCursorRef.current || '0'
+          const sseRes = await fetch(
+            `/api/copilot/chat/stream?streamId=${activeStreamId}&after=${encodeURIComponent(resumeAfter)}`,
+            { signal: abortController.signal }
+          )
+          if (!sseRes.ok || !sseRes.body) {
+            reconnectFailed = true
+            logger.warn('Recovery SSE returned no readable body', {
+              status: sseRes.status,
+              streamId: activeStreamId,
+            })
+            setError(RECONNECT_TAIL_ERROR)
+            return
+          }
+
+          const hadStreamError = await processSSEStreamRef.current(
+            sseRes.body.getReader(),
             assistantId,
-            expectedGen: gen,
-            snapshot,
-            initialLastEventId: lastEventIdRef.current,
-          })
-          if (streamGenRef.current === gen && !result.aborted) {
-            finalizeRef.current(result.error ? { error: true } : undefined)
+            gen
+          )
+          if (hadStreamError) {
+            reconnectFailed = true
           }
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') return
-          logger.warn('Unexpected error during reconnect', {
-            streamId: activeStreamId,
-            chatId: chatHistory.id,
-            error: err instanceof Error ? err.message : String(err),
-          })
-          if (streamGenRef.current === gen) {
-            try {
-              finalizeRef.current({ error: true })
-            } catch (finalizeError) {
-              logger.error('Reconnect fallback finalize failed', {
-                streamId: activeStreamId,
-                chatId: chatHistory.id,
-                error:
-                  finalizeError instanceof Error ? finalizeError.message : String(finalizeError),
-              })
-              sendingRef.current = false
-              setIsSending(false)
-              setIsReconnecting(false)
-              abortControllerRef.current = null
-              setError('Failed to reconnect to the active stream')
-            }
-          }
+          reconnectFailed = true
         } finally {
-          if (abortControllerRef.current === abortController) {
-            abortControllerRef.current = null
+          setIsReconnecting(false)
+          if (streamGenRef.current === gen) {
+            finalizeRef.current(reconnectFailed ? { error: true } : undefined)
           }
         }
       }
       reconnect()
     }
-  }, [applyChatHistorySnapshot, attachToExistingStream, chatHistory, queryClient])
+  }, [chatHistory, workspaceId, queryClient])
 
   const processSSEStream = useCallback(
     async (
       reader: ReadableStreamDefaultReader<Uint8Array>,
       assistantId: string,
-      options?: StreamProcessingOptions
+      expectedGen?: number
     ) => {
-      const { expectedGen, initialLastEventId = 0, preserveExistingState = false } = options ?? {}
       const decoder = new TextDecoder()
       streamReaderRef.current = reader
       let buffer = ''
-      const blocks: ContentBlock[] = preserveExistingState ? [...streamingBlocksRef.current] : []
+      const blocks: ContentBlock[] = []
       const toolMap = new Map<string, number>()
       const toolArgsMap = new Map<string, Record<string, unknown>>()
-      const clientExecutionStarted = clientExecutionStartedRef.current
+      const clientExecutionStarted = new Set<string>()
       let activeSubagent: string | undefined
       let activeCompactionId: string | undefined
-      let runningText = preserveExistingState ? streamingContentRef.current : ''
+      let runningText = ''
       let lastContentSource: 'main' | 'subagent' | null = null
       let streamRequestId: string | undefined
-      let lastEventId = initialLastEventId
-      let sawDoneEvent = false
 
-      if (!preserveExistingState) {
-        streamingContentRef.current = ''
-        streamingBlocksRef.current = []
-      }
-
-      for (const [index, block] of blocks.entries()) {
-        if (block.type === 'tool_call' && block.toolCall?.id) {
-          toolMap.set(block.toolCall.id, index)
-          if (block.toolCall.params) {
-            toolArgsMap.set(block.toolCall.id, block.toolCall.params)
-          }
-        }
-      }
+      streamingContentRef.current = ''
+      streamingBlocksRef.current = []
 
       const ensureTextBlock = (): ContentBlock => {
         const last = blocks[blocks.length - 1]
@@ -942,14 +640,15 @@ export function useChat(
         flush()
       }
 
-      const buildInlineErrorTag = (payload: SSEPayload) => {
-        const data = getPayloadData(payload) as Record<string, unknown> | undefined
+      const buildInlineErrorTag = (event: MothershipStreamV1EventEnvelope) => {
+        const data = getPayloadData(event)
         const message =
-          (data?.displayMessage as string | undefined) ||
-          payload.error ||
+          (typeof data.displayMessage === 'string' ? data.displayMessage : undefined) ||
+          (typeof data.message === 'string' ? data.message : undefined) ||
+          (typeof data.error === 'string' ? data.error : undefined) ||
           'An unexpected error occurred'
-        const provider = (data?.provider as string | undefined) || undefined
-        const code = (data?.code as string | undefined) || undefined
+        const provider = typeof data.provider === 'string' ? data.provider : undefined
+        const code = typeof data.code === 'string' ? data.code : undefined
         return `<mothership-error>${JSON.stringify({
           message,
           ...(code ? { code } : {}),
@@ -996,34 +695,47 @@ export function useChat(
             if (!line.startsWith('data: ')) continue
             const raw = line.slice(6)
 
-            let parsed: SSEPayload
+            let parsed: MothershipStreamV1EventEnvelope
             try {
               parsed = JSON.parse(raw)
             } catch {
               continue
             }
 
-            if (typeof (parsed as SSEPayload & { eventId?: unknown }).eventId === 'number') {
-              lastEventId = Math.max(
-                lastEventId,
-                (parsed as SSEPayload & { eventId: number }).eventId
-              )
-              lastEventIdRef.current = lastEventId
+            if (parsed.trace?.requestId && parsed.trace.requestId !== streamRequestId) {
+              streamRequestId = parsed.trace.requestId
+              flush()
+            }
+            if (parsed.stream?.streamId) {
+              streamIdRef.current = parsed.stream.streamId
+            }
+            if (parsed.stream?.cursor) {
+              lastCursorRef.current = parsed.stream.cursor
+            } else if (typeof parsed.seq === 'number') {
+              lastCursorRef.current = String(parsed.seq)
             }
 
             logger.debug('SSE event received', parsed)
             switch (parsed.type) {
-              case 'chat_id': {
-                if (parsed.chatId) {
+              case 'session': {
+                const payload = getPayloadData(parsed)
+                const kind = typeof payload.kind === 'string' ? payload.kind : ''
+                const payloadChatId =
+                  typeof payload.chatId === 'string'
+                    ? payload.chatId
+                    : typeof parsed.stream?.chatId === 'string'
+                      ? parsed.stream.chatId
+                      : undefined
+                if (kind === 'chat' && payloadChatId) {
                   const isNewChat = !chatIdRef.current
-                  chatIdRef.current = parsed.chatId
+                  chatIdRef.current = payloadChatId
                   const selected = selectedChatIdRef.current
                   if (selected == null) {
                     if (isNewChat) {
-                      setResolvedChatId(parsed.chatId)
+                      setResolvedChatId(payloadChatId)
                     }
-                  } else if (parsed.chatId === selected) {
-                    setResolvedChatId(parsed.chatId)
+                  } else if (payloadChatId === selected) {
+                    setResolvedChatId(payloadChatId)
                   }
                   queryClient.invalidateQueries({
                     queryKey: taskKeys.list(workspaceId),
@@ -1032,8 +744,8 @@ export function useChat(
                     const userMsg = pendingUserMsgRef.current
                     const activeStreamId = streamIdRef.current
                     if (userMsg && activeStreamId) {
-                      queryClient.setQueryData<TaskChatHistory>(taskKeys.detail(parsed.chatId), {
-                        id: parsed.chatId,
+                      queryClient.setQueryData<TaskChatHistory>(taskKeys.detail(payloadChatId), {
+                        id: payloadChatId,
                         title: null,
                         messages: [
                           {
@@ -1050,23 +762,22 @@ export function useChat(
                       window.history.replaceState(
                         null,
                         '',
-                        `/workspace/${workspaceId}/task/${parsed.chatId}`
+                        `/workspace/${workspaceId}/task/${payloadChatId}`
                       )
                     }
                   }
                 }
-                break
-              }
-              case 'request_id': {
-                const rid = typeof parsed.data === 'string' ? parsed.data : undefined
-                if (rid) {
-                  streamRequestId = rid
-                  flush()
+                if (kind === 'title') {
+                  queryClient.invalidateQueries({
+                    queryKey: taskKeys.list(workspaceId),
+                  })
+                  onTitleUpdateRef.current?.()
                 }
                 break
               }
-              case 'content': {
-                const chunk = typeof parsed.data === 'string' ? parsed.data : (parsed.content ?? '')
+              case 'text': {
+                const payload = getPayloadData(parsed)
+                const chunk = typeof payload.text === 'string' ? payload.text : ''
                 if (chunk) {
                   const contentSource: 'main' | 'subagent' = activeSubagent ? 'subagent' : 'main'
                   const needsBoundaryNewline =
@@ -1085,177 +796,124 @@ export function useChat(
                 }
                 break
               }
-              case 'tool_generating':
-              case 'tool_call': {
-                const id = parsed.toolCallId
-                const data = getPayloadData(parsed)
-                const name = parsed.toolName || data?.name || 'unknown'
-                const isPartial = data?.partial === true
+              case 'tool': {
+                const payload = getPayloadData(parsed)
+                const phase = typeof payload.phase === 'string' ? payload.phase : 'call'
+                const id =
+                  typeof payload.toolCallId === 'string'
+                    ? payload.toolCallId
+                    : typeof payload.id === 'string'
+                      ? payload.id
+                      : undefined
                 if (!id) break
 
-                if (name === 'tool_search_tool_regex') {
+                if (phase === 'args_delta') {
+                  const delta =
+                    typeof payload.argumentsDelta === 'string' ? payload.argumentsDelta : ''
+                  if (!delta) break
+
+                  const toolName =
+                    typeof payload.toolName === 'string'
+                      ? payload.toolName
+                      : (blocks[toolMap.get(id) ?? -1]?.toolCall?.name ?? '')
+                  const streamWorkspaceFile =
+                    activeSubagent === 'file_write' || toolName === 'workspace_file'
+
+                  if (streamWorkspaceFile) {
+                    let prev = streamingFileRef.current
+                    if (!prev) {
+                      prev = { fileName: '', content: '' }
+                      streamingFileRef.current = prev
+                      setStreamingFile(prev)
+                    }
+                    const raw = prev.content + delta
+                    let fileName = prev.fileName
+                    if (!fileName) {
+                      const match = raw.match(/"fileName"\s*:\s*"([^"]+)"/)
+                      if (match) {
+                        fileName = match[1]
+                      }
+                    }
+                    const fileIdMatch = raw.match(/"fileId"\s*:\s*"([^"]+)"/)
+                    const matchedResourceId = fileIdMatch?.[1]
+                    if (
+                      matchedResourceId &&
+                      resourcesRef.current.some(
+                        (resource) => resource.type === 'file' && resource.id === matchedResourceId
+                      )
+                    ) {
+                      setActiveResourceId(matchedResourceId)
+                      setResources((rs) =>
+                        rs.filter((resource) => resource.id !== 'streaming-file')
+                      )
+                    } else if (fileName || fileIdMatch) {
+                      const hasStreamingResource = resourcesRef.current.some(
+                        (resource) => resource.id === 'streaming-file'
+                      )
+                      if (!hasStreamingResource) {
+                        addResource({
+                          type: 'file',
+                          id: 'streaming-file',
+                          title: fileName || 'Writing file...',
+                        })
+                      } else if (fileName) {
+                        setResources((rs) =>
+                          rs.map((resource) =>
+                            resource.id === 'streaming-file'
+                              ? { ...resource, title: fileName }
+                              : resource
+                          )
+                        )
+                      }
+                    }
+                    const next = { fileName, content: raw }
+                    streamingFileRef.current = next
+                    setStreamingFile(next)
+                  }
+
+                  const idx = toolMap.get(id)
+                  if (idx !== undefined && blocks[idx].toolCall) {
+                    const tc = blocks[idx].toolCall!
+                    tc.streamingArgs = (tc.streamingArgs ?? '') + delta
+                    flush()
+                  }
                   break
                 }
-                const ui = parsed.ui || data?.ui
-                if (ui?.hidden) break
-                const displayTitle = ui?.title || ui?.phaseLabel
-                const phaseLabel = ui?.phaseLabel
-                const args = (data?.arguments ?? data?.input) as Record<string, unknown> | undefined
-                if (!toolMap.has(id)) {
-                  toolMap.set(id, blocks.length)
-                  blocks.push({
-                    type: 'tool_call',
-                    toolCall: {
-                      id,
-                      name,
-                      status: 'executing',
-                      displayTitle,
-                      phaseLabel,
-                      params: args,
-                      calledBy: activeSubagent,
-                    },
-                  })
-                  if (name === 'read' || isResourceToolName(name)) {
-                    if (args) toolArgsMap.set(id, args)
-                  }
-                } else {
-                  const idx = toolMap.get(id)!
-                  const tc = blocks[idx].toolCall
-                  if (tc) {
-                    tc.name = name
-                    if (displayTitle) tc.displayTitle = displayTitle
-                    if (phaseLabel) tc.phaseLabel = phaseLabel
-                    if (args) tc.params = args
-                  }
-                }
-                flush()
 
-                if (
-                  parsed.type === 'tool_call' &&
-                  ui?.clientExecutable &&
-                  isWorkflowToolName(name) &&
-                  !isPartial &&
-                  !clientExecutionStarted.has(id)
-                ) {
-                  clientExecutionStarted.add(id)
-                  const args = data?.arguments ?? data?.input ?? {}
-                  const targetWorkflowId =
-                    typeof (args as Record<string, unknown>).workflowId === 'string'
-                      ? ((args as Record<string, unknown>).workflowId as string)
-                      : useWorkflowRegistry.getState().activeWorkflowId
-                  if (targetWorkflowId) {
-                    const meta = useWorkflowRegistry.getState().workflows[targetWorkflowId]
-                    const wasAdded = addResource({
-                      type: 'workflow',
-                      id: targetWorkflowId,
-                      title: meta?.name ?? 'Workflow',
-                    })
-                    if (!wasAdded && activeResourceIdRef.current !== targetWorkflowId) {
-                      setActiveResourceId(targetWorkflowId)
-                    }
-                    onResourceEventRef.current?.()
+                if (phase === 'result') {
+                  const idx = toolMap.get(id)
+                  if (idx === undefined || !blocks[idx].toolCall) {
+                    break
                   }
-                  executeRunToolOnClient(id, name, args as Record<string, unknown>)
-                }
-                break
-              }
-              case 'tool_call_delta': {
-                const id = parsed.toolCallId
-                const delta = typeof parsed.data === 'string' ? parsed.data : ''
-                if (!id || !delta) break
-
-                const toolName = typeof parsed.toolName === 'string' ? parsed.toolName : ''
-                const streamWorkspaceFile =
-                  activeSubagent === 'file_write' || toolName === 'workspace_file'
-
-                if (streamWorkspaceFile) {
-                  let prev = streamingFileRef.current
-                  if (!prev) {
-                    prev = { fileName: '', content: '' }
-                    streamingFileRef.current = prev
-                    setStreamingFile(prev)
-                  }
-                  const raw = prev.content + delta
-                  let fileName = prev.fileName
-                  if (!fileName) {
-                    const m = raw.match(/"fileName"\s*:\s*"([^"]+)"/)
-                    if (m) {
-                      fileName = m[1]
-                    }
-                  }
-                  const fileIdMatch = raw.match(/"fileId"\s*:\s*"([^"]+)"/)
-                  const matchedResourceId = fileIdMatch?.[1]
-                  if (
-                    matchedResourceId &&
-                    resourcesRef.current.some(
-                      (resource) => resource.type === 'file' && resource.id === matchedResourceId
-                    )
-                  ) {
-                    setActiveResourceId(matchedResourceId)
-                    setResources((rs) => rs.filter((resource) => resource.id !== 'streaming-file'))
-                  } else if (fileName || fileIdMatch) {
-                    const hasStreamingResource = resourcesRef.current.some(
-                      (resource) => resource.id === 'streaming-file'
-                    )
-                    if (!hasStreamingResource) {
-                      addResource({
-                        type: 'file',
-                        id: 'streaming-file',
-                        title: fileName || 'Writing file...',
-                      })
-                    } else if (fileName) {
-                      setResources((rs) =>
-                        rs.map((resource) =>
-                          resource.id === 'streaming-file'
-                            ? { ...resource, title: fileName }
-                            : resource
-                        )
-                      )
-                    }
-                  }
-                  const next = { fileName, content: raw }
-                  streamingFileRef.current = next
-                  setStreamingFile(next)
-                }
-
-                const idx = toolMap.get(id)
-                if (idx !== undefined && blocks[idx].toolCall) {
                   const tc = blocks[idx].toolCall!
-                  tc.streamingArgs = (tc.streamingArgs ?? '') + delta
-                  flush()
-                }
-                break
-              }
-              case 'tool_result': {
-                const id = parsed.toolCallId || getPayloadData(parsed)?.id
-                if (!id) break
-                const idx = toolMap.get(id)
-                if (idx !== undefined && blocks[idx].toolCall) {
-                  const tc = blocks[idx].toolCall!
-
-                  const payloadData = getPayloadData(parsed)
-                  const resultObj =
-                    parsed.result && typeof parsed.result === 'object'
-                      ? (parsed.result as Record<string, unknown>)
-                      : undefined
+                  const resultObj = asPayloadRecord(payload.result)
+                  const success =
+                    typeof payload.success === 'boolean'
+                      ? payload.success
+                      : payload.status === 'success'
                   const isCancelled =
                     resultObj?.reason === 'user_cancelled' ||
                     resultObj?.cancelledByUser === true ||
-                    (payloadData as Record<string, unknown> | undefined)?.reason ===
-                      'user_cancelled' ||
-                    (payloadData as Record<string, unknown> | undefined)?.cancelledByUser === true
+                    payload.reason === 'user_cancelled' ||
+                    payload.cancelledByUser === true ||
+                    payload.status === 'cancelled'
 
                   if (isCancelled) {
                     tc.status = 'cancelled'
                     tc.displayTitle = 'Stopped by user'
                   } else {
-                    tc.status = parsed.success ? 'success' : 'error'
+                    tc.status = success ? 'success' : 'error'
                   }
                   tc.streamingArgs = undefined
                   tc.result = {
-                    success: !!parsed.success,
-                    output: parsed.result ?? getPayloadData(parsed)?.result,
-                    error: (parsed.error ?? getPayloadData(parsed)?.error) as string | undefined,
+                    success: !!success,
+                    output:
+                      payload.result !== undefined
+                        ? payload.result
+                        : payload.output !== undefined
+                          ? payload.output
+                          : payload.data,
+                    error: typeof payload.error === 'string' ? payload.error : undefined,
                   }
                   flush()
 
@@ -1330,39 +988,101 @@ export function useChat(
                       setResources((rs) => rs.filter((r) => r.id !== 'streaming-file'))
                     }
                   }
+
+                  if (tc.status === 'error' && tc.name === 'workspace_file') {
+                    setStreamingFile(null)
+                    streamingFileRef.current = null
+                    setResources((rs) => rs.filter((resource) => resource.id !== 'streaming-file'))
+                  }
+                  break
                 }
 
-                break
-              }
-              case 'resource_added': {
-                const resource = parsed.resource
-                if (resource?.type && resource?.id) {
-                  const wasAdded = addResource(resource)
-                  invalidateResourceQueries(queryClient, workspaceId, resource.type, resource.id)
+                const name =
+                  typeof payload.toolName === 'string'
+                    ? payload.toolName
+                    : typeof payload.name === 'string'
+                      ? payload.name
+                      : 'unknown'
+                const isPartial = payload.partial === true
+                if (name === 'tool_search_tool_regex') {
+                  break
+                }
+                const ui = getToolUI(payload)
+                if (ui?.hidden) break
+                const displayTitle = ui?.title || ui?.phaseLabel
+                const phaseLabel = ui?.phaseLabel
+                const args = (asPayloadRecord(payload.arguments) ??
+                  asPayloadRecord(payload.input)) as Record<string, unknown> | undefined
 
-                  if (!wasAdded && activeResourceIdRef.current !== resource.id) {
-                    setActiveResourceId(resource.id)
+                if (!toolMap.has(id)) {
+                  toolMap.set(id, blocks.length)
+                  blocks.push({
+                    type: 'tool_call',
+                    toolCall: {
+                      id,
+                      name,
+                      status: 'executing',
+                      displayTitle,
+                      phaseLabel,
+                      params: args,
+                      calledBy: activeSubagent,
+                    },
+                  })
+                  if (name === 'read' || isResourceToolName(name)) {
+                    if (args) toolArgsMap.set(id, args)
                   }
-                  onResourceEventRef.current?.()
+                } else {
+                  const idx = toolMap.get(id)!
+                  const tc = blocks[idx].toolCall
+                  if (tc) {
+                    tc.name = name
+                    if (displayTitle) tc.displayTitle = displayTitle
+                    if (phaseLabel) tc.phaseLabel = phaseLabel
+                    if (args) tc.params = args
+                  }
+                }
+                flush()
 
-                  if (resource.type === 'workflow') {
-                    const wasRegistered = ensureWorkflowInRegistry(
-                      resource.id,
-                      resource.title,
-                      workspaceId
-                    )
-                    if (wasAdded && wasRegistered) {
-                      useWorkflowRegistry.getState().setActiveWorkflow(resource.id)
-                    } else {
-                      useWorkflowRegistry.getState().loadWorkflowState(resource.id)
+                if (
+                  ui?.clientExecutable &&
+                  isWorkflowToolName(name) &&
+                  !isPartial &&
+                  !clientExecutionStarted.has(id)
+                ) {
+                  clientExecutionStarted.add(id)
+                  const toolArgs = args ?? {}
+                  const targetWorkflowId =
+                    typeof toolArgs.workflowId === 'string'
+                      ? toolArgs.workflowId
+                      : useWorkflowRegistry.getState().activeWorkflowId
+                  if (targetWorkflowId) {
+                    const meta = useWorkflowRegistry.getState().workflows[targetWorkflowId]
+                    const wasAdded = addResource({
+                      type: 'workflow',
+                      id: targetWorkflowId,
+                      title: meta?.name ?? 'Workflow',
+                    })
+                    if (!wasAdded && activeResourceIdRef.current !== targetWorkflowId) {
+                      setActiveResourceId(targetWorkflowId)
                     }
+                    onResourceEventRef.current?.()
                   }
+                  executeRunToolOnClient(id, name, toolArgs)
                 }
                 break
               }
-              case 'resource_deleted': {
-                const resource = parsed.resource
-                if (resource?.type && resource?.id) {
+              case 'resource': {
+                const payload = getPayloadData(parsed)
+                const resource = asPayloadRecord(payload.resource)
+                if (
+                  !resource ||
+                  typeof resource.type !== 'string' ||
+                  typeof resource.id !== 'string'
+                ) {
+                  break
+                }
+
+                if (payload.op === 'remove') {
                   removeResource(resource.type as MothershipResourceType, resource.id)
                   invalidateResourceQueries(
                     queryClient,
@@ -1371,99 +1091,122 @@ export function useChat(
                     resource.id
                   )
                   onResourceEventRef.current?.()
+                  break
+                }
+
+                const nextResource = {
+                  type: resource.type as MothershipResourceType,
+                  id: resource.id,
+                  title: typeof resource.title === 'string' ? resource.title : resource.id,
+                }
+                const wasAdded = addResource(nextResource)
+                invalidateResourceQueries(
+                  queryClient,
+                  workspaceId,
+                  nextResource.type,
+                  nextResource.id
+                )
+
+                if (!wasAdded && activeResourceIdRef.current !== nextResource.id) {
+                  setActiveResourceId(nextResource.id)
+                }
+                onResourceEventRef.current?.()
+
+                if (nextResource.type === 'workflow') {
+                  const wasRegistered = ensureWorkflowInRegistry(
+                    nextResource.id,
+                    nextResource.title,
+                    workspaceId
+                  )
+                  if (wasAdded && wasRegistered) {
+                    useWorkflowRegistry.getState().setActiveWorkflow(nextResource.id)
+                  } else {
+                    useWorkflowRegistry.getState().loadWorkflowState(nextResource.id)
+                  }
                 }
                 break
               }
-              case 'context_compaction_start': {
-                const compactionId = `compaction_${Date.now()}`
-                activeCompactionId = compactionId
-                toolMap.set(compactionId, blocks.length)
-                blocks.push({
-                  type: 'tool_call',
-                  toolCall: {
-                    id: compactionId,
-                    name: 'context_compaction',
-                    status: 'executing',
-                    displayTitle: 'Compacting context...',
-                  },
-                })
-                flush()
-                break
-              }
-              case 'context_compaction': {
-                const compactionId = activeCompactionId || `compaction_${Date.now()}`
-                activeCompactionId = undefined
-                const idx = toolMap.get(compactionId)
-                if (idx !== undefined && blocks[idx]?.toolCall) {
-                  blocks[idx].toolCall!.status = 'success'
-                  blocks[idx].toolCall!.displayTitle = 'Compacted context'
-                } else {
+              case 'run': {
+                const payload = getPayloadData(parsed)
+                const kind = typeof payload.kind === 'string' ? payload.kind : ''
+                if (kind === 'compaction_start') {
+                  const compactionId = `compaction_${Date.now()}`
+                  activeCompactionId = compactionId
                   toolMap.set(compactionId, blocks.length)
                   blocks.push({
                     type: 'tool_call',
                     toolCall: {
                       id: compactionId,
                       name: 'context_compaction',
-                      status: 'success',
-                      displayTitle: 'Compacted context',
+                      status: 'executing',
+                      displayTitle: 'Compacting context...',
                     },
                   })
-                }
-                flush()
-                break
-              }
-              case 'tool_error': {
-                const id = parsed.toolCallId || getPayloadData(parsed)?.id
-                if (!id) break
-                const idx = toolMap.get(id)
-                if (idx !== undefined && blocks[idx].toolCall) {
-                  blocks[idx].toolCall!.status = 'error'
-                  if (blocks[idx].toolCall?.name === 'workspace_file') {
-                    setStreamingFile(null)
-                    streamingFileRef.current = null
-                    setResources((rs) => rs.filter((resource) => resource.id !== 'streaming-file'))
+                  flush()
+                } else if (kind === 'compaction_done') {
+                  const compactionId = activeCompactionId || `compaction_${Date.now()}`
+                  activeCompactionId = undefined
+                  const idx = toolMap.get(compactionId)
+                  if (idx !== undefined && blocks[idx]?.toolCall) {
+                    blocks[idx].toolCall!.status = 'success'
+                    blocks[idx].toolCall!.displayTitle = 'Compacted context'
+                  } else {
+                    toolMap.set(compactionId, blocks.length)
+                    blocks.push({
+                      type: 'tool_call',
+                      toolCall: {
+                        id: compactionId,
+                        name: 'context_compaction',
+                        status: 'success',
+                        displayTitle: 'Compacted context',
+                      },
+                    })
                   }
                   flush()
                 }
                 break
               }
-              case 'subagent_start': {
-                const name = parsed.subagent || getPayloadData(parsed)?.agent
-                if (name) {
+              case 'span': {
+                const payload = getPayloadData(parsed)
+                const kind = typeof payload.kind === 'string' ? payload.kind : ''
+                if (kind !== 'subagent') {
+                  break
+                }
+                const spanEvent = typeof payload.event === 'string' ? payload.event : ''
+                const name =
+                  typeof payload.agent === 'string'
+                    ? payload.agent
+                    : typeof parsed.scope?.agentId === 'string'
+                      ? parsed.scope.agentId
+                      : undefined
+                if (spanEvent === 'start' && name) {
                   activeSubagent = name
                   blocks.push({ type: 'subagent', content: name })
                   if (name === 'file_write') {
                     const emptyFile = { fileName: '', content: '' }
-                    // Ref must be updated synchronously: tool_call_delta can arrive before React
-                    // re-renders after setStreamingFile, and the handler only appends when prev exists.
                     streamingFileRef.current = emptyFile
                     setStreamingFile(emptyFile)
                   }
                   flush()
+                } else if (spanEvent === 'end') {
+                  activeSubagent = undefined
+                  blocks.push({ type: 'subagent_end' })
+                  flush()
                 }
                 break
               }
-              case 'subagent_end': {
-                activeSubagent = undefined
-                blocks.push({ type: 'subagent_end' })
-                flush()
-                break
-              }
-              case 'title_updated': {
-                queryClient.invalidateQueries({
-                  queryKey: taskKeys.list(workspaceId),
-                })
-                onTitleUpdateRef.current?.()
-                break
-              }
               case 'error': {
+                const payload = getPayloadData(parsed)
                 sawStreamError = true
-                setError(parsed.error || 'An error occurred')
+                setError(
+                  (typeof payload.message === 'string' ? payload.message : undefined) ||
+                    (typeof payload.error === 'string' ? payload.error : undefined) ||
+                    'An error occurred'
+                )
                 appendInlineErrorTag(buildInlineErrorTag(parsed))
                 break
               }
-              case 'done': {
-                sawDoneEvent = true
+              case 'complete': {
                 break
               }
             }
@@ -1474,11 +1217,7 @@ export function useChat(
           streamReaderRef.current = null
         }
       }
-      return {
-        sawStreamError,
-        sawDoneEvent,
-        lastEventId,
-      }
+      return sawStreamError
     },
     [workspaceId, queryClient, addResource, removeResource]
   )
@@ -1550,16 +1289,6 @@ export function useChat(
 
   const messagesRef = useRef(messages)
   messagesRef.current = messages
-  const visibleMessageQueue = useMemo(
-    () =>
-      pendingRecoveryMessage
-        ? [
-            pendingRecoveryMessage,
-            ...messageQueue.filter((msg) => msg.id !== pendingRecoveryMessage.id),
-          ]
-        : messageQueue,
-    [messageQueue, pendingRecoveryMessage]
-  )
 
   const finalize = useCallback(
     (options?: { error?: boolean }) => {
@@ -1577,21 +1306,6 @@ export function useChat(
 
       if (options?.error) {
         setMessageQueue([])
-        return
-      }
-
-      const recoveryMessage = pendingRecoveryMessageRef.current
-      if (recoveryMessage) {
-        setPendingRecoveryMessage(null)
-        const gen = streamGenRef.current
-        queueMicrotask(() => {
-          if (streamGenRef.current !== gen) return
-          sendMessageRef.current(
-            recoveryMessage.content,
-            recoveryMessage.fileAttachments,
-            recoveryMessage.contexts
-          )
-        })
         return
       }
 
@@ -1635,8 +1349,7 @@ export function useChat(
 
       pendingUserMsgRef.current = { id: userMessageId, content: message }
       streamIdRef.current = userMessageId
-      lastEventIdRef.current = 0
-      clientExecutionStartedRef.current.clear()
+      lastCursorRef.current = '0'
 
       const storedAttachments: TaskStoredFileAttachment[] | undefined =
         fileAttachments && fileAttachments.length > 0
@@ -1650,9 +1363,6 @@ export function useChat(
           : undefined
 
       const requestChatId = selectedChatIdRef.current ?? chatIdRef.current
-      const previousChatHistory = requestChatId
-        ? queryClient.getQueryData<TaskChatHistory>(taskKeys.detail(requestChatId))
-        : undefined
       if (requestChatId) {
         const cachedUserMsg: TaskStoredMessage = {
           id: userMessageId,
@@ -1672,7 +1382,6 @@ export function useChat(
       }
 
       const userAttachments = storedAttachments?.map(toDisplayAttachment)
-      const previousMessages = messagesRef.current
 
       const messageContexts = contexts?.map((c) => ({
         kind: c.kind,
@@ -1736,132 +1445,20 @@ export function useChat(
 
         if (!response.body) throw new Error('No response body')
 
-        const termination = await processSSEStream(response.body.getReader(), assistantId, {
-          expectedGen: gen,
-        })
+        const hadStreamError = await processSSEStream(response.body.getReader(), assistantId, gen)
         if (streamGenRef.current === gen) {
-          if (termination.sawStreamError) {
-            finalize({ error: true })
-            return
-          }
-
-          const batch = await fetchStreamBatch(
-            userMessageId,
-            termination.lastEventId,
-            abortController.signal
-          )
-          if (streamGenRef.current !== gen) {
-            return
-          }
-          if (isTerminalStreamStatus(batch.status)) {
-            finalize(batch.status === 'error' ? { error: true } : undefined)
-            return
-          }
-
-          logger.warn(
-            'Primary stream ended without terminal event, attempting in-place reconnect',
-            {
-              streamId: userMessageId,
-              lastEventId: termination.lastEventId,
-              streamStatus: batch.status,
-              sawDoneEvent: termination.sawDoneEvent,
-            }
-          )
-
-          const reconnectResult = await attachToExistingStream({
-            streamId: userMessageId,
-            assistantId,
-            expectedGen: gen,
-            snapshot: {
-              events: batch.events,
-              status: batch.status,
-            },
-            initialLastEventId:
-              batch.events[batch.events.length - 1]?.eventId ?? termination.lastEventId,
-          })
-
-          if (streamGenRef.current === gen && !reconnectResult.aborted) {
-            finalize(reconnectResult.error ? { error: true } : undefined)
-          }
+          finalize(hadStreamError ? { error: true } : undefined)
         }
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return
-        const errorMessage = err instanceof Error ? err.message : 'Failed to send message'
-        if (requestChatId && isActiveStreamConflictError(errorMessage)) {
-          logger.info('Active stream conflict detected while sending message; reattaching', {
-            chatId: requestChatId,
-            attemptedStreamId: userMessageId,
-          })
-
-          if (previousChatHistory) {
-            queryClient.setQueryData(taskKeys.detail(requestChatId), previousChatHistory)
-          }
-          setMessages(previousMessages)
-          const queuedMessage: QueuedMessage = {
-            id: crypto.randomUUID(),
-            content: message,
-            fileAttachments,
-            contexts,
-          }
-          pendingRecoveryMessageRef.current = queuedMessage
-          setPendingRecoveryMessage(queuedMessage)
-
-          try {
-            const pendingRecovery = await preparePendingStreamRecovery(requestChatId)
-            if (!pendingRecovery) {
-              setError(errorMessage)
-              if (streamGenRef.current === gen) {
-                finalize({ error: true })
-              }
-              return
-            }
-
-            streamIdRef.current = pendingRecovery.streamId
-            lastEventIdRef.current =
-              pendingRecovery.snapshot?.events?.[pendingRecovery.snapshot.events.length - 1]
-                ?.eventId ?? 0
-
-            const rehydratedMessages = messagesRef.current
-            const lastAssistantMsg = [...rehydratedMessages]
-              .reverse()
-              .find((m) => m.role === 'assistant')
-            const recoveryAssistantId = lastAssistantMsg?.id ?? assistantId
-
-            const reconnectResult = await attachToExistingStream({
-              streamId: pendingRecovery.streamId,
-              assistantId: recoveryAssistantId,
-              expectedGen: gen,
-              snapshot: pendingRecovery.snapshot,
-              initialLastEventId: lastEventIdRef.current,
-            })
-
-            if (streamGenRef.current === gen && !reconnectResult.aborted) {
-              finalize(reconnectResult.error ? { error: true } : undefined)
-            }
-            return
-          } catch (recoveryError) {
-            logger.warn('Failed to recover active stream after conflict', {
-              chatId: requestChatId,
-              error: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
-            })
-          }
-        }
-
-        setError(errorMessage)
+        setError(err instanceof Error ? err.message : 'Failed to send message')
         if (streamGenRef.current === gen) {
           finalize({ error: true })
         }
         return
       }
     },
-    [
-      workspaceId,
-      queryClient,
-      processSSEStream,
-      finalize,
-      attachToExistingStream,
-      preparePendingStreamRecovery,
-    ]
+    [workspaceId, queryClient, processSSEStream, finalize]
   )
   sendMessageRef.current = sendMessage
 
@@ -1880,10 +1477,6 @@ export function useChat(
     abortControllerRef.current = null
     sendingRef.current = false
     setIsSending(false)
-    setIsReconnecting(false)
-    lastEventIdRef.current = 0
-    pendingRecoveryMessageRef.current = null
-    setPendingRecoveryMessage(null)
 
     setMessages((prev) =>
       prev.map((msg) => {
@@ -1971,47 +1564,24 @@ export function useChat(
   }, [invalidateChatQueries, persistPartialResponse, executionStream])
 
   const removeFromQueue = useCallback((id: string) => {
-    if (pendingRecoveryMessageRef.current?.id === id) {
-      pendingRecoveryMessageRef.current = null
-      setPendingRecoveryMessage(null)
-      return
-    }
     messageQueueRef.current = messageQueueRef.current.filter((m) => m.id !== id)
     setMessageQueue((prev) => prev.filter((m) => m.id !== id))
   }, [])
 
   const sendNow = useCallback(
     async (id: string) => {
-      const recoveryMessage = pendingRecoveryMessageRef.current
-      const msg =
-        recoveryMessage?.id === id
-          ? recoveryMessage
-          : messageQueueRef.current.find((m) => m.id === id)
+      const msg = messageQueueRef.current.find((m) => m.id === id)
       if (!msg) return
       // Eagerly update ref so a rapid second click finds the message already gone
-      if (recoveryMessage?.id === id) {
-        pendingRecoveryMessageRef.current = null
-        setPendingRecoveryMessage(null)
-      } else {
-        messageQueueRef.current = messageQueueRef.current.filter((m) => m.id !== id)
-      }
+      messageQueueRef.current = messageQueueRef.current.filter((m) => m.id !== id)
       await stopGeneration()
-      if (recoveryMessage?.id !== id) {
-        setMessageQueue((prev) => prev.filter((m) => m.id !== id))
-      }
+      setMessageQueue((prev) => prev.filter((m) => m.id !== id))
       await sendMessage(msg.content, msg.fileAttachments, msg.contexts)
     },
     [stopGeneration, sendMessage]
   )
 
   const editQueuedMessage = useCallback((id: string): QueuedMessage | undefined => {
-    const recoveryMessage = pendingRecoveryMessageRef.current
-    if (recoveryMessage?.id === id) {
-      pendingRecoveryMessageRef.current = null
-      setPendingRecoveryMessage(null)
-      return recoveryMessage
-    }
-
     const msg = messageQueueRef.current.find((m) => m.id === id)
     if (!msg) return undefined
     messageQueueRef.current = messageQueueRef.current.filter((m) => m.id !== id)
@@ -2025,9 +1595,6 @@ export function useChat(
       abortControllerRef.current = null
       streamGenRef.current++
       sendingRef.current = false
-      lastEventIdRef.current = 0
-      clientExecutionStartedRef.current.clear()
-      pendingRecoveryMessageRef.current = null
     }
   }, [])
 
@@ -2045,7 +1612,7 @@ export function useChat(
     addResource,
     removeResource,
     reorderResources,
-    messageQueue: visibleMessageQueue,
+    messageQueue,
     removeFromQueue,
     sendNow,
     editQueuedMessage,

@@ -11,6 +11,29 @@ const DEFAULT_CONTRACT_PATH = resolve(
 )
 const OUTPUT_PATH = resolve(ROOT, 'apps/sim/lib/copilot/generated/mothership-stream-v1.ts')
 
+function generateRuntimeConstants(schema: Record<string, unknown>): string {
+  const defs = (schema.$defs ?? schema.definitions ?? {}) as Record<string, unknown>
+  const lines: string[] = []
+
+  for (const [name, def] of Object.entries(defs)) {
+    if (!def || typeof def !== 'object') continue
+    const defObj = def as Record<string, unknown>
+    const enumValues = defObj.enum
+    if (!Array.isArray(enumValues) || enumValues.length === 0) continue
+    if (!enumValues.every((v) => typeof v === 'string')) continue
+
+    const entries = (enumValues as string[])
+      .map((v) => `  ${JSON.stringify(v)}: ${JSON.stringify(v)}`)
+      .join(',\n')
+
+    lines.push(
+      `export const ${name} = {\n${entries},\n} as const;\n`
+    )
+  }
+
+  return lines.join('\n')
+}
+
 async function main() {
   const checkOnly = process.argv.includes('--check')
   const inputPathArg = process.argv.find((arg) => arg.startsWith('--input='))
@@ -18,12 +41,15 @@ async function main() {
 
   const raw = await readFile(inputPath, 'utf8')
   const schema = JSON.parse(raw)
-  const rendered = await compile(schema, 'MothershipStreamV1EventEnvelope', {
+  const types = await compile(schema, 'MothershipStreamV1EventEnvelope', {
     bannerComment:
       '// AUTO-GENERATED FILE. DO NOT EDIT.\n//',
     unreachableDefinitions: true,
     additionalProperties: false
   })
+
+  const constants = generateRuntimeConstants(schema)
+  const rendered = constants ? `${types}\n${constants}\n` : types
 
   if (checkOnly) {
     const existing = await readFile(OUTPUT_PATH, 'utf8').catch(() => null)

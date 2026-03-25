@@ -1,7 +1,14 @@
 import { createLogger } from '@sim/logger'
 import { upsertAsyncToolCall } from '@/lib/copilot/async-runs/repository'
 import { STREAM_TIMEOUT_MS } from '@/lib/copilot/constants'
-import { appendCopilotLogContext } from '@/lib/copilot/logging'
+import {
+  MothershipStreamV1EventType,
+  MothershipStreamV1RunKind,
+  MothershipStreamV1SessionKind,
+  MothershipStreamV1TextChannel,
+  MothershipStreamV1ToolPhase,
+} from '@/lib/copilot/generated/mothership-stream-v1'
+import { TOOL_CALL_STATUS } from '@/lib/copilot/mothership-stream'
 import {
   asRecord,
   getEventData,
@@ -16,7 +23,7 @@ import type {
   ContentBlock,
   ExecutionContext,
   OrchestratorOptions,
-  SSEEvent,
+  StreamEvent,
   StreamingContext,
   ToolCallState,
 } from '@/lib/copilot/orchestrator/types'
@@ -54,25 +61,13 @@ function abortPendingToolIfStreamDead(
   toolCall.status = 'cancelled'
   toolCall.endTime = Date.now()
   markToolResultSeen(toolCallId)
-  markToolComplete(
-    toolCall.id,
-    toolCall.name,
-    499,
-    'Request aborted before tool execution',
-    {
-      cancelled: true,
-    },
-    context.messageId
-  ).catch((err) => {
-    logger.error(
-      appendCopilotLogContext('markToolComplete fire-and-forget failed (stream aborted)', {
-        messageId: context.messageId,
-      }),
-      {
-        toolCallId: toolCall.id,
-        error: err instanceof Error ? err.message : String(err),
-      }
-    )
+  markToolComplete(toolCall.id, toolCall.name, 499, 'Request aborted before tool execution', {
+    cancelled: true,
+  }).catch((err) => {
+    logger.error('markToolComplete fire-and-forget failed (stream aborted)', {
+      toolCallId: toolCall.id,
+      error: err instanceof Error ? err.message : String(err),
+    })
   })
   return true
 }
@@ -81,13 +76,13 @@ function abortPendingToolIfStreamDead(
  * Extract the `ui` object from a Go SSE event. The Go backend enriches
  * tool_call events with `ui: { requiresConfirmation, clientExecutable, ... }`.
  */
-function getEventUI(event: SSEEvent): {
+function getEventUI(event: StreamEvent): {
   requiresConfirmation: boolean
   clientExecutable: boolean
   internal: boolean
   hidden: boolean
 } {
-  const raw = asRecord((event as unknown as Record<string, unknown>).ui)
+  const raw = asRecord(getEventData(event)?.ui)
   return {
     requiresConfirmation: raw.requiresConfirmation === true,
     clientExecutable: raw.clientExecutable === true,
@@ -103,8 +98,7 @@ function getEventUI(event: SSEEvent): {
 function handleClientCompletion(
   toolCall: ToolCallState,
   toolCallId: string,
-  completion: { status: string; message?: string; data?: Record<string, unknown> } | null,
-  context: StreamingContext
+  completion: { status: string; message?: string; data?: Record<string, unknown> } | null
 ): void {
   if (completion?.status === 'background') {
     toolCall.status = 'skipped'
@@ -114,18 +108,12 @@ function handleClientCompletion(
       toolCall.name,
       202,
       completion.message || 'Tool execution moved to background',
-      { background: true },
-      context.messageId
+      { background: true }
     ).catch((err) => {
-      logger.error(
-        appendCopilotLogContext('markToolComplete fire-and-forget failed (client background)', {
-          messageId: context.messageId,
-        }),
-        {
-          toolCallId: toolCall.id,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      )
+      logger.error('markToolComplete fire-and-forget failed (client background)', {
+        toolCallId: toolCall.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
     })
     markToolResultSeen(toolCallId)
     return
@@ -137,19 +125,12 @@ function handleClientCompletion(
       toolCall.id,
       toolCall.name,
       400,
-      completion.message || 'Tool execution rejected',
-      undefined,
-      context.messageId
+      completion.message || 'Tool execution rejected'
     ).catch((err) => {
-      logger.error(
-        appendCopilotLogContext('markToolComplete fire-and-forget failed (client rejected)', {
-          messageId: context.messageId,
-        }),
-        {
-          toolCallId: toolCall.id,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      )
+      logger.error('markToolComplete fire-and-forget failed (client rejected)', {
+        toolCallId: toolCall.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
     })
     markToolResultSeen(toolCallId)
     return
@@ -162,18 +143,12 @@ function handleClientCompletion(
       toolCall.name,
       499,
       completion.message || 'Workflow execution was stopped manually by the user.',
-      completion.data,
-      context.messageId
+      completion.data
     ).catch((err) => {
-      logger.error(
-        appendCopilotLogContext('markToolComplete fire-and-forget failed (client cancelled)', {
-          messageId: context.messageId,
-        }),
-        {
-          toolCallId: toolCall.id,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      )
+      logger.error('markToolComplete fire-and-forget failed (client cancelled)', {
+        toolCallId: toolCall.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
     })
     markToolResultSeen(toolCallId)
     return
@@ -182,25 +157,15 @@ function handleClientCompletion(
   toolCall.status = success ? 'success' : 'error'
   toolCall.endTime = Date.now()
   const msg = completion?.message || (success ? 'Tool completed' : 'Tool failed or timed out')
-  markToolComplete(
-    toolCall.id,
-    toolCall.name,
-    success ? 200 : 500,
-    msg,
-    completion?.data,
-    context.messageId
-  ).catch((err) => {
-    logger.error(
-      appendCopilotLogContext('markToolComplete fire-and-forget failed (client completion)', {
-        messageId: context.messageId,
-      }),
-      {
+  markToolComplete(toolCall.id, toolCall.name, success ? 200 : 500, msg, completion?.data).catch(
+    (err) => {
+      logger.error('markToolComplete fire-and-forget failed (client completion)', {
         toolCallId: toolCall.id,
         toolName: toolCall.name,
         error: err instanceof Error ? err.message : String(err),
-      }
-    )
-  })
+      })
+    }
+  )
   markToolResultSeen(toolCallId)
 }
 
@@ -213,8 +178,7 @@ async function emitSyntheticToolResult(
   toolCallId: string,
   toolName: string,
   completion: { status: string; message?: string; data?: Record<string, unknown> } | null,
-  options: OrchestratorOptions,
-  context: StreamingContext
+  options: OrchestratorOptions
 ): Promise<void> {
   const success = completion?.status === 'success'
   const isCancelled = completion?.status === 'cancelled'
@@ -225,24 +189,25 @@ async function emitSyntheticToolResult(
 
   try {
     await options.onEvent?.({
-      type: 'tool_result',
-      toolCallId,
-      toolName,
-      success,
-      result: resultPayload,
-      error: !success ? completion?.message : undefined,
-    } as SSEEvent)
-  } catch (error) {
-    logger.warn(
-      appendCopilotLogContext('Failed to emit synthetic tool_result', {
-        messageId: context.messageId,
-      }),
-      {
+      type: MothershipStreamV1EventType.tool,
+      payload: {
         toolCallId,
         toolName,
-        error: error instanceof Error ? error.message : String(error),
-      }
-    )
+        executor: 'client',
+        mode: 'async',
+        phase: MothershipStreamV1ToolPhase.result,
+        success,
+        result: resultPayload,
+        ...(completion?.status ? { status: completion.status } : {}),
+        ...(!success && completion?.message ? { error: completion.message } : {}),
+      },
+    })
+  } catch (error) {
+    logger.warn('Failed to emit synthetic tool_result', {
+      toolCallId,
+      toolName,
+      error: error instanceof Error ? error.message : String(error),
+    })
   }
 }
 
@@ -283,8 +248,8 @@ function ensureTerminalToolCallState(
   return toolCall
 }
 
-export type SSEHandler = (
-  event: SSEEvent,
+export type StreamHandler = (
+  event: StreamEvent,
   context: StreamingContext,
   execContext: ExecutionContext,
   options: OrchestratorOptions
@@ -297,107 +262,54 @@ function addContentBlock(context: StreamingContext, block: Omit<ContentBlock, 't
   })
 }
 
-export const sseHandlers: Record<string, SSEHandler> = {
-  chat_id: (event, context, execContext) => {
-    const chatId = asRecord(event.data).chatId as string | undefined
-    context.chatId = chatId
-    if (chatId) {
-      execContext.chatId = chatId
+export const sseHandlers: Record<string, StreamHandler> = {
+  session: (event, context, execContext) => {
+    const data = getEventData(event)
+    if (data?.kind === MothershipStreamV1SessionKind.chat) {
+      const chatId = data.chatId as string | undefined
+      context.chatId = chatId
+      if (chatId) {
+        execContext.chatId = chatId
+      }
     }
   },
-  request_id: (event, context) => {
-    const rid = typeof event.data === 'string' ? event.data : undefined
-    if (rid) {
-      context.requestId = rid
-      logger.error(
-        appendCopilotLogContext('Mapped copilot message to Go trace ID', {
-          messageId: context.messageId,
-        }),
-        {
-          goTraceId: rid,
-          chatId: context.chatId,
-          executionId: context.executionId,
-          runId: context.runId,
+  tool: async (event, context, execContext, options) => {
+    const data = getEventData(event)
+    const phase = data?.phase as string | undefined
+    const toolCallId = (data?.toolCallId as string | undefined) || (data?.id as string | undefined)
+    if (!toolCallId) return
+    const toolName =
+      (data?.toolName as string | undefined) ||
+      (data?.name as string | undefined) ||
+      context.toolCalls.get(toolCallId)?.name ||
+      ''
+
+    if (phase === MothershipStreamV1ToolPhase.args_delta) {
+      return
+    }
+
+    if (phase === MothershipStreamV1ToolPhase.result) {
+      const current = ensureTerminalToolCallState(context, toolCallId, toolName)
+      const { success, hasResultData, hasError } = inferToolSuccess(data)
+      current.status = data?.status === 'cancelled' ? 'cancelled' : success ? 'success' : 'error'
+      current.endTime = Date.now()
+      if (hasResultData) {
+        current.result = {
+          success,
+          output: data?.result || data?.data,
         }
-      )
-    }
-  },
-  title_updated: () => {},
-  tool_result: (event, context) => {
-    const data = getEventData(event)
-    const toolCallId = event.toolCallId || (data?.id as string | undefined)
-    if (!toolCallId) return
-    const toolName =
-      event.toolName ||
-      (data?.name as string | undefined) ||
-      context.toolCalls.get(toolCallId)?.name ||
-      ''
-    const current = ensureTerminalToolCallState(context, toolCallId, toolName)
-
-    const { success, hasResultData, hasError } = inferToolSuccess(data)
-
-    current.status = success ? 'success' : 'error'
-    current.endTime = Date.now()
-    if (hasResultData) {
-      current.result = {
-        success,
-        output: data?.result || data?.data,
       }
-    }
-    if (hasError) {
-      const resultObj = asRecord(data?.result)
-      current.error = (data?.error || resultObj.error) as string | undefined
-    }
-    markToolResultSeen(toolCallId)
-  },
-  tool_error: (event, context) => {
-    const data = getEventData(event)
-    const toolCallId = event.toolCallId || (data?.id as string | undefined)
-    if (!toolCallId) return
-    const toolName =
-      event.toolName ||
-      (data?.name as string | undefined) ||
-      context.toolCalls.get(toolCallId)?.name ||
-      ''
-    const current = ensureTerminalToolCallState(context, toolCallId, toolName)
-    current.status = 'error'
-    current.error = (data?.error as string | undefined) || 'Tool execution failed'
-    current.endTime = Date.now()
-    markToolResultSeen(toolCallId)
-  },
-  tool_call_delta: () => {
-    // Argument streaming delta — no action needed on orchestrator side
-  },
-  tool_generating: (event, context) => {
-    const data = getEventData(event)
-    const toolCallId =
-      event.toolCallId ||
-      (data?.toolCallId as string | undefined) ||
-      (data?.id as string | undefined)
-    const toolName =
-      event.toolName || (data?.toolName as string | undefined) || (data?.name as string | undefined)
-    if (!toolCallId || !toolName) return
-    if (!context.toolCalls.has(toolCallId)) {
-      const toolCall = {
-        id: toolCallId,
-        name: toolName,
-        status: 'pending' as const,
-        startTime: Date.now(),
+      if (hasError) {
+        const resultObj = asRecord(data?.result)
+        current.error = (data?.error || resultObj.error) as string | undefined
       }
-      context.toolCalls.set(toolCallId, toolCall)
-      addContentBlock(context, { type: 'tool_call', toolCall })
+      markToolResultSeen(toolCallId)
+      return
     }
-  },
-  tool_call: async (event, context, execContext, options) => {
-    const toolData = getEventData(event) || ({} as Record<string, unknown>)
-    const toolCallId = (toolData.id as string | undefined) || event.toolCallId
-    const toolName = (toolData.name as string | undefined) || event.toolName
-    if (!toolCallId || !toolName) return
 
-    const args = (toolData.arguments || toolData.input || asRecord(event.data).input) as
-      | Record<string, unknown>
-      | undefined
-    const isPartial = toolData.partial === true
+    const args = (data?.arguments || data?.input) as Record<string, unknown> | undefined
+    const isGenerating = data?.status === TOOL_CALL_STATUS.generating
+    const isPartial = data?.partial === true || isGenerating
     const existing = context.toolCalls.get(toolCallId)
 
     if (
@@ -466,29 +378,19 @@ export const sseHandlers: Record<string, SSEHandler> = {
             args,
           })
         } catch (err) {
-          logger.warn(
-            appendCopilotLogContext('Failed to persist async tool row before execution', {
-              messageId: context.messageId,
-            }),
-            {
-              toolCallId,
-              toolName,
-              error: err instanceof Error ? err.message : String(err),
-            }
-          )
-        }
-        return executeToolAndReport(toolCallId, context, execContext, options)
-      })().catch((err) => {
-        logger.error(
-          appendCopilotLogContext('Parallel tool execution failed', {
-            messageId: context.messageId,
-          }),
-          {
+          logger.warn('Failed to persist async tool row before execution', {
             toolCallId,
             toolName,
             error: err instanceof Error ? err.message : String(err),
-          }
-        )
+          })
+        }
+        return executeToolAndReport(toolCallId, context, execContext, options)
+      })().catch((err) => {
+        logger.error('Parallel tool execution failed', {
+          toolCallId,
+          toolName,
+          error: err instanceof Error ? err.message : String(err),
+        })
         return {
           status: 'error',
           message: err instanceof Error ? err.message : String(err),
@@ -527,24 +429,19 @@ export const sseHandlers: Record<string, SSEHandler> = {
           args,
           status: 'running',
         }).catch((err) => {
-          logger.warn(
-            appendCopilotLogContext('Failed to persist async tool row for client-executable tool', {
-              messageId: context.messageId,
-            }),
-            {
-              toolCallId,
-              toolName,
-              error: err instanceof Error ? err.message : String(err),
-            }
-          )
+          logger.warn('Failed to persist async tool row for client-executable tool', {
+            toolCallId,
+            toolName,
+            error: err instanceof Error ? err.message : String(err),
+          })
         })
         const completion = await waitForToolCompletion(
           toolCallId,
           options.timeout || STREAM_TIMEOUT_MS,
           options.abortSignal
         )
-        handleClientCompletion(toolCall, toolCallId, completion, context)
-        await emitSyntheticToolResult(toolCallId, toolCall.name, completion, options, context)
+        handleClientCompletion(toolCall, toolCallId, completion)
+        await emitSyntheticToolResult(toolCallId, toolCall.name, completion, options)
       }
       return
     }
@@ -555,57 +452,81 @@ export const sseHandlers: Record<string, SSEHandler> = {
       }
     }
   },
-  reasoning: (event, context) => {
-    const d = asRecord(event.data)
-    const phase = d.phase || asRecord(d.data).phase
-    if (phase === 'start') {
-      context.isInThinkingBlock = true
-      context.currentThinkingBlock = {
-        type: 'thinking',
-        content: '',
-        timestamp: Date.now(),
+  text: (event, context) => {
+    const d = getEventData(event)
+    if (d?.channel === MothershipStreamV1TextChannel.thinking) {
+      const phase = d.phase as string | undefined
+      if (phase === 'start') {
+        context.isInThinkingBlock = true
+        context.currentThinkingBlock = {
+          type: 'thinking',
+          content: '',
+          timestamp: Date.now(),
+        }
+        return
       }
+      if (phase === 'end') {
+        if (context.currentThinkingBlock) {
+          context.contentBlocks.push(context.currentThinkingBlock)
+        }
+        context.isInThinkingBlock = false
+        context.currentThinkingBlock = null
+        return
+      }
+      const chunk = d?.text as string | undefined
+      if (!chunk || !context.currentThinkingBlock) return
+      context.currentThinkingBlock.content = `${context.currentThinkingBlock.content || ''}${chunk}`
       return
     }
-    if (phase === 'end') {
-      if (context.currentThinkingBlock) {
-        context.contentBlocks.push(context.currentThinkingBlock)
-      }
-      context.isInThinkingBlock = false
-      context.currentThinkingBlock = null
-      return
-    }
-    const chunk = (d.data || d.content || event.content) as string | undefined
-    if (!chunk || !context.currentThinkingBlock) return
-    context.currentThinkingBlock.content = `${context.currentThinkingBlock.content || ''}${chunk}`
-  },
-  content: (event, context) => {
-    // Go backend sends content as a plain string in event.data, not wrapped in an object.
-    let chunk: string | undefined
-    if (typeof event.data === 'string') {
-      chunk = event.data
-    } else {
-      const d = asRecord(event.data)
-      chunk = (d.content || d.data || event.content) as string | undefined
-    }
+    const chunk = d?.text as string | undefined
     if (!chunk) return
     context.accumulatedContent += chunk
     addContentBlock(context, { type: 'text', content: chunk })
   },
-  done: (event, context) => {
-    const d = asRecord(event.data)
-    const response = asRecord(d.response)
-    const asyncPause = asRecord(response.async_pause)
-    if (asyncPause.checkpointId) {
+  run: (event, context) => {
+    const d = getEventData(event)
+    if (!d) return
+    const kind = d?.kind as string | undefined
+    if (kind === MothershipStreamV1RunKind.checkpoint_pause) {
       context.awaitingAsyncContinuation = {
-        checkpointId: String(asyncPause.checkpointId),
-        executionId:
-          typeof asyncPause.executionId === 'string' ? asyncPause.executionId : context.executionId,
-        runId: typeof asyncPause.runId === 'string' ? asyncPause.runId : context.runId,
-        pendingToolCallIds: Array.isArray(asyncPause.pendingToolCallIds)
-          ? asyncPause.pendingToolCallIds.map((id) => String(id))
+        checkpointId: String(d?.checkpointId),
+        executionId: typeof d?.executionId === 'string' ? d.executionId : context.executionId,
+        runId: typeof d?.runId === 'string' ? d.runId : context.runId,
+        pendingToolCallIds: Array.isArray(d?.pendingToolCallIds)
+          ? d.pendingToolCallIds.map((id) => String(id))
           : [],
       }
+      context.streamComplete = true
+      return
+    }
+    if (kind === MothershipStreamV1RunKind.compaction_start) {
+      addContentBlock(context, {
+        type: 'tool_call',
+        toolCall: {
+          id: `compaction-${Date.now()}`,
+          name: 'context_compaction',
+          status: 'executing',
+        },
+      })
+      return
+    }
+    if (kind === MothershipStreamV1RunKind.compaction_done) {
+      addContentBlock(context, {
+        type: 'tool_call',
+        toolCall: {
+          id: `compaction-${Date.now()}`,
+          name: 'context_compaction',
+          status: 'success',
+        },
+      })
+      return
+    }
+  },
+  complete: (event, context) => {
+    const d = getEventData(event)
+    if (!d) {
+      context.streamComplete = true
+      return
     }
     if (d.usage) {
       const u = asRecord(d.usage)
@@ -624,45 +545,73 @@ export const sseHandlers: Record<string, SSEHandler> = {
     }
     context.streamComplete = true
   },
-  start: () => {},
   error: (event, context) => {
-    const d = asRecord(event.data)
-    const message = (d.message || d.error || event.error) as string | undefined
+    const d = getEventData(event)
+    const message = (d?.message || d?.error) as string | undefined
     if (message) {
       context.errors.push(message)
     }
     context.streamComplete = true
   },
+  span: () => {},
 }
 
-export const subAgentHandlers: Record<string, SSEHandler> = {
-  content: (event, context) => {
+export const subAgentHandlers: Record<string, StreamHandler> = {
+  text: (event, context) => {
     const parentToolCallId = context.subAgentParentToolCallId
-    if (!parentToolCallId || !event.data) return
-    // Go backend sends content as a plain string in event.data
-    let chunk: string | undefined
-    if (typeof event.data === 'string') {
-      chunk = event.data
-    } else {
-      const d = asRecord(event.data)
-      chunk = (d.content || d.data || event.content) as string | undefined
-    }
+    const d = getEventData(event)
+    if (!parentToolCallId || d?.channel !== 'assistant') return
+    const chunk = d?.text as string | undefined
     if (!chunk) return
     context.subAgentContent[parentToolCallId] =
       (context.subAgentContent[parentToolCallId] || '') + chunk
     addContentBlock(context, { type: 'subagent_text', content: chunk })
   },
-  tool_call: async (event, context, execContext, options) => {
+  tool: async (event, context, execContext, options) => {
     const parentToolCallId = context.subAgentParentToolCallId
     if (!parentToolCallId) return
     const toolData = getEventData(event) || ({} as Record<string, unknown>)
-    const toolCallId = (toolData.id as string | undefined) || event.toolCallId
-    const toolName = (toolData.name as string | undefined) || event.toolName
+    const toolCallId =
+      (toolData.toolCallId as string | undefined) || (toolData.id as string | undefined)
+    const toolName =
+      (toolData.toolName as string | undefined) || (toolData.name as string | undefined)
     if (!toolCallId || !toolName) return
-    const isPartial = toolData.partial === true
-    const args = (toolData.arguments || toolData.input || asRecord(event.data).input) as
-      | Record<string, unknown>
-      | undefined
+    const phase = toolData.phase as string | undefined
+    if (phase === 'args_delta') return
+    if (phase === 'result') {
+      const toolCalls = context.subAgentToolCalls[parentToolCallId] || []
+      const subAgentToolCall = toolCalls.find((tc) => tc.id === toolCallId)
+      const mainToolCall = ensureTerminalToolCallState(context, toolCallId, toolName)
+      const { success, hasResultData, hasError } = inferToolSuccess(toolData)
+      const status = toolData.status === 'cancelled' ? 'cancelled' : success ? 'success' : 'error'
+      const endTime = Date.now()
+      const result = hasResultData
+        ? { success, output: toolData?.result || toolData?.data }
+        : undefined
+
+      if (subAgentToolCall) {
+        subAgentToolCall.status = status
+        subAgentToolCall.endTime = endTime
+        if (result) subAgentToolCall.result = result
+        if (hasError) {
+          const resultObj = asRecord(toolData?.result)
+          subAgentToolCall.error = (toolData?.error || resultObj.error) as string | undefined
+        }
+      }
+
+      mainToolCall.status = status
+      mainToolCall.endTime = endTime
+      if (result) mainToolCall.result = result
+      if (hasError) {
+        const resultObj = asRecord(toolData?.result)
+        mainToolCall.error = (toolData?.error || resultObj.error) as string | undefined
+      }
+      markToolResultSeen(toolCallId)
+      return
+    }
+    const isGenerating = toolData.status === TOOL_CALL_STATUS.generating
+    const isPartial = toolData.partial === true || isGenerating
+    const args = (toolData.arguments || toolData.input) as Record<string, unknown> | undefined
 
     const existing = context.toolCalls.get(toolCallId)
     // Ignore late/duplicate tool_call events once we already have a result.
@@ -726,29 +675,19 @@ export const subAgentHandlers: Record<string, SSEHandler> = {
             args,
           })
         } catch (err) {
-          logger.warn(
-            appendCopilotLogContext('Failed to persist async subagent tool row before execution', {
-              messageId: context.messageId,
-            }),
-            {
-              toolCallId,
-              toolName,
-              error: err instanceof Error ? err.message : String(err),
-            }
-          )
-        }
-        return executeToolAndReport(toolCallId, context, execContext, options)
-      })().catch((err) => {
-        logger.error(
-          appendCopilotLogContext('Parallel subagent tool execution failed', {
-            messageId: context.messageId,
-          }),
-          {
+          logger.warn('Failed to persist async subagent tool row before execution', {
             toolCallId,
             toolName,
             error: err instanceof Error ? err.message : String(err),
-          }
-        )
+          })
+        }
+        return executeToolAndReport(toolCallId, context, execContext, options)
+      })().catch((err) => {
+        logger.error('Parallel subagent tool execution failed', {
+          toolCallId,
+          toolName,
+          error: err instanceof Error ? err.message : String(err),
+        })
         return {
           status: 'error',
           message: err instanceof Error ? err.message : String(err),
@@ -782,25 +721,19 @@ export const subAgentHandlers: Record<string, SSEHandler> = {
           args,
           status: 'running',
         }).catch((err) => {
-          logger.warn(
-            appendCopilotLogContext(
-              'Failed to persist async tool row for client-executable subagent tool',
-              { messageId: context.messageId }
-            ),
-            {
-              toolCallId,
-              toolName,
-              error: err instanceof Error ? err.message : String(err),
-            }
-          )
+          logger.warn('Failed to persist async tool row for client-executable subagent tool', {
+            toolCallId,
+            toolName,
+            error: err instanceof Error ? err.message : String(err),
+          })
         })
         const completion = await waitForToolCompletion(
           toolCallId,
           options.timeout || STREAM_TIMEOUT_MS,
           options.abortSignal
         )
-        handleClientCompletion(toolCall, toolCallId, completion, context)
-        await emitSyntheticToolResult(toolCallId, toolCall.name, completion, options, context)
+        handleClientCompletion(toolCall, toolCallId, completion)
+        await emitSyntheticToolResult(toolCallId, toolCall.name, completion, options)
       }
       return
     }
@@ -811,64 +744,16 @@ export const subAgentHandlers: Record<string, SSEHandler> = {
       }
     }
   },
-  tool_result: (event, context) => {
-    const parentToolCallId = context.subAgentParentToolCallId
-    if (!parentToolCallId) return
-    const data = getEventData(event)
-    const toolCallId = event.toolCallId || (data?.id as string | undefined)
-    if (!toolCallId) return
-    const toolName = event.toolName || (data?.name as string | undefined) || ''
-
-    // Update in subAgentToolCalls.
-    const toolCalls = context.subAgentToolCalls[parentToolCallId] || []
-    const subAgentToolCall = toolCalls.find((tc) => tc.id === toolCallId)
-
-    // Also update in main toolCalls (where we added it for execution).
-    const mainToolCall = ensureTerminalToolCallState(context, toolCallId, toolName)
-
-    const { success, hasResultData, hasError } = inferToolSuccess(data)
-
-    const status = success ? 'success' : 'error'
-    const endTime = Date.now()
-    const result = hasResultData ? { success, output: data?.result || data?.data } : undefined
-
-    if (subAgentToolCall) {
-      subAgentToolCall.status = status
-      subAgentToolCall.endTime = endTime
-      if (result) subAgentToolCall.result = result
-      if (hasError) {
-        const resultObj = asRecord(data?.result)
-        subAgentToolCall.error = (data?.error || resultObj.error) as string | undefined
-      }
-    }
-
-    if (mainToolCall) {
-      mainToolCall.status = status
-      mainToolCall.endTime = endTime
-      if (result) mainToolCall.result = result
-      if (hasError) {
-        const resultObj = asRecord(data?.result)
-        mainToolCall.error = (data?.error || resultObj.error) as string | undefined
-      }
-    }
-    if (subAgentToolCall || mainToolCall) {
-      markToolResultSeen(toolCallId)
-    }
-  },
+  span: () => {},
 }
 
-export function handleSubagentRouting(event: SSEEvent, context: StreamingContext): boolean {
-  if (!event.subagent) return false
+export function handleSubagentRouting(event: StreamEvent, context: StreamingContext): boolean {
+  if (event.scope?.lane !== 'subagent') return false
   if (!context.subAgentParentToolCallId) {
-    logger.warn(
-      appendCopilotLogContext('Subagent event missing parent tool call', {
-        messageId: context.messageId,
-      }),
-      {
-        type: event.type,
-        subagent: event.subagent,
-      }
-    )
+    logger.warn('Subagent event missing parent tool call', {
+      type: event.type,
+      subagent: event.scope?.agentId,
+    })
     return false
   }
   return true

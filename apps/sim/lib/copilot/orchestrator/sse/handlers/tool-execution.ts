@@ -3,7 +3,10 @@ import { userTableRows } from '@sim/db/schema'
 import { createLogger } from '@sim/logger'
 import { eq } from 'drizzle-orm'
 import { completeAsyncToolCall, markAsyncToolRunning } from '@/lib/copilot/async-runs/repository'
-import { appendCopilotLogContext } from '@/lib/copilot/logging'
+import {
+  MothershipStreamV1EventType,
+  MothershipStreamV1ToolPhase,
+} from '@/lib/copilot/generated/mothership-stream-v1'
 import { waitForToolConfirmation } from '@/lib/copilot/orchestrator/persistence'
 import { asRecord, markToolResultSeen } from '@/lib/copilot/orchestrator/sse/utils'
 import { executeToolServerSide, markToolComplete } from '@/lib/copilot/orchestrator/tool-executor'
@@ -11,7 +14,7 @@ import {
   type ExecutionContext,
   isTerminalToolCallStatus,
   type OrchestratorOptions,
-  type SSEEvent,
+  type StreamEvent,
   type StreamingContext,
   type ToolCallResult,
 } from '@/lib/copilot/orchestrator/types'
@@ -187,15 +190,12 @@ async function maybeWriteOutputToFile(
       contentType
     )
 
-    logger.error(
-      appendCopilotLogContext('Tool output written to file', { messageId: context.messageId }),
-      {
-        toolName,
-        fileName,
-        size: buffer.length,
-        fileId: uploaded.id,
-      }
-    )
+    logger.info('Tool output written to file', {
+      toolName,
+      fileName,
+      size: buffer.length,
+      fileId: uploaded.id,
+    })
 
     return {
       success: true,
@@ -209,16 +209,11 @@ async function maybeWriteOutputToFile(
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    logger.warn(
-      appendCopilotLogContext('Failed to write tool output to file', {
-        messageId: context.messageId,
-      }),
-      {
-        toolName,
-        outputPath,
-        error: message,
-      }
-    )
+    logger.warn('Failed to write tool output to file', {
+      toolName,
+      outputPath,
+      error: message,
+    })
     return {
       success: false,
       error: `Failed to write output file: ${message}`,
@@ -298,11 +293,10 @@ function terminalCompletionFromToolCall(toolCall: {
 function reportCancelledTool(
   toolCall: { id: string; name: string },
   message: string,
-  messageId?: string,
   data: Record<string, unknown> = { cancelled: true }
 ): void {
-  markToolComplete(toolCall.id, toolCall.name, 499, message, data, messageId).catch((err) => {
-    logger.error(appendCopilotLogContext('markToolComplete failed (cancelled)', { messageId }), {
+  markToolComplete(toolCall.id, toolCall.name, 499, message, data).catch((err) => {
+    logger.error('markToolComplete failed (cancelled)', {
       toolCallId: toolCall.id,
       toolName: toolCall.name,
       error: err instanceof Error ? err.message : String(err),
@@ -397,14 +391,11 @@ async function maybeWriteOutputToTable(
       }
     })
 
-    logger.error(
-      appendCopilotLogContext('Tool output written to table', { messageId: context.messageId }),
-      {
-        toolName,
-        tableId: outputTable,
-        rowCount: rows.length,
-      }
-    )
+    logger.info('Tool output written to table', {
+      toolName,
+      tableId: outputTable,
+      rowCount: rows.length,
+    })
 
     return {
       success: true,
@@ -415,16 +406,11 @@ async function maybeWriteOutputToTable(
       },
     }
   } catch (err) {
-    logger.warn(
-      appendCopilotLogContext('Failed to write tool output to table', {
-        messageId: context.messageId,
-      }),
-      {
-        toolName,
-        outputTable,
-        error: err instanceof Error ? err.message : String(err),
-      }
-    )
+    logger.warn('Failed to write tool output to table', {
+      toolName,
+      outputTable,
+      error: err instanceof Error ? err.message : String(err),
+    })
     return {
       success: false,
       error: `Failed to write to table: ${err instanceof Error ? err.message : String(err)}`,
@@ -524,16 +510,13 @@ async function maybeWriteReadCsvToTable(
       }
     })
 
-    logger.error(
-      appendCopilotLogContext('Read output written to table', { messageId: context.messageId }),
-      {
-        toolName,
-        tableId: outputTable,
-        tableName: table.name,
-        rowCount: rows.length,
-        filePath,
-      }
-    )
+    logger.info('Read output written to table', {
+      toolName,
+      tableId: outputTable,
+      tableName: table.name,
+      rowCount: rows.length,
+      filePath,
+    })
 
     return {
       success: true,
@@ -545,16 +528,11 @@ async function maybeWriteReadCsvToTable(
       },
     }
   } catch (err) {
-    logger.warn(
-      appendCopilotLogContext('Failed to write read output to table', {
-        messageId: context.messageId,
-      }),
-      {
-        toolName,
-        outputTable,
-        error: err instanceof Error ? err.message : String(err),
-      }
-    )
+    logger.warn('Failed to write read output to table', {
+      toolName,
+      outputTable,
+      error: err instanceof Error ? err.message : String(err),
+    })
     return {
       success: false,
       error: `Failed to import into table: ${err instanceof Error ? err.message : String(err)}`,
@@ -588,21 +566,17 @@ export async function executeToolAndReport(
       result: { cancelled: true },
       error: 'Request aborted before tool execution',
     }).catch(() => {})
-    reportCancelledTool(toolCall, 'Request aborted before tool execution', context.messageId)
+    reportCancelledTool(toolCall, 'Request aborted before tool execution')
     return cancelledCompletion('Request aborted before tool execution')
   }
 
   toolCall.status = 'executing'
   await markAsyncToolRunning(toolCall.id, 'sim-stream').catch(() => {})
 
-  logger.error(
-    appendCopilotLogContext('Tool execution started', { messageId: context.messageId }),
-    {
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      params: toolCall.params,
-    }
-  )
+  logger.info('Tool execution started', {
+    toolCallId: toolCall.id,
+    toolName: toolCall.name,
+  })
 
   try {
     let result = await executeToolServerSide(toolCall, execContext)
@@ -619,7 +593,7 @@ export async function executeToolAndReport(
         result: { cancelled: true },
         error: 'Request aborted during tool execution',
       }).catch(() => {})
-      reportCancelledTool(toolCall, 'Request aborted during tool execution', context.messageId)
+      reportCancelledTool(toolCall, 'Request aborted during tool execution')
       return cancelledCompletion('Request aborted during tool execution')
     }
     result = await maybeWriteOutputToFile(toolCall.name, toolCall.params, result, execContext)
@@ -633,11 +607,7 @@ export async function executeToolAndReport(
         result: { cancelled: true },
         error: 'Request aborted during tool post-processing',
       }).catch(() => {})
-      reportCancelledTool(
-        toolCall,
-        'Request aborted during tool post-processing',
-        context.messageId
-      )
+      reportCancelledTool(toolCall, 'Request aborted during tool post-processing')
       return cancelledCompletion('Request aborted during tool post-processing')
     }
     result = await maybeWriteOutputToTable(toolCall.name, toolCall.params, result, execContext)
@@ -651,11 +621,7 @@ export async function executeToolAndReport(
         result: { cancelled: true },
         error: 'Request aborted during tool post-processing',
       }).catch(() => {})
-      reportCancelledTool(
-        toolCall,
-        'Request aborted during tool post-processing',
-        context.messageId
-      )
+      reportCancelledTool(toolCall, 'Request aborted during tool post-processing')
       return cancelledCompletion('Request aborted during tool post-processing')
     }
     result = await maybeWriteReadCsvToTable(toolCall.name, toolCall.params, result, execContext)
@@ -669,11 +635,7 @@ export async function executeToolAndReport(
         result: { cancelled: true },
         error: 'Request aborted during tool post-processing',
       }).catch(() => {})
-      reportCancelledTool(
-        toolCall,
-        'Request aborted during tool post-processing',
-        context.messageId
-      )
+      reportCancelledTool(toolCall, 'Request aborted during tool post-processing')
       return cancelledCompletion('Request aborted during tool post-processing')
     }
     toolCall.status = result.success ? 'success' : 'error'
@@ -689,24 +651,18 @@ export async function executeToolAndReport(
           : raw && typeof raw === 'object'
             ? JSON.stringify(raw).slice(0, 200)
             : undefined
-      logger.error(
-        appendCopilotLogContext('Tool execution succeeded', { messageId: context.messageId }),
-        {
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          outputPreview: preview,
-        }
-      )
+      logger.info('Tool execution succeeded', {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        outputPreview: preview,
+      })
     } else {
-      logger.warn(
-        appendCopilotLogContext('Tool execution failed', { messageId: context.messageId }),
-        {
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          error: result.error,
-          params: toolCall.params,
-        }
-      )
+      logger.warn('Tool execution failed', {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        error: result.error,
+        params: toolCall.params,
+      })
     }
 
     // If create_workflow was successful, update the execution context with the new workflowId.
@@ -734,11 +690,7 @@ export async function executeToolAndReport(
 
     if (abortRequested(context, execContext, options)) {
       toolCall.status = 'cancelled'
-      reportCancelledTool(
-        toolCall,
-        'Request aborted before tool result delivery',
-        context.messageId
-      )
+      reportCancelledTool(toolCall, 'Request aborted before tool result delivery')
       return cancelledCompletion('Request aborted before tool result delivery')
     }
 
@@ -753,32 +705,26 @@ export async function executeToolAndReport(
       toolCall.name,
       result.success ? 200 : 500,
       result.error || (result.success ? 'Tool completed' : 'Tool failed'),
-      result.output,
-      context.messageId
+      result.output
     ).catch((err) => {
-      logger.error(
-        appendCopilotLogContext('markToolComplete fire-and-forget failed', {
-          messageId: context.messageId,
-        }),
-        {
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      )
+      logger.error('markToolComplete fire-and-forget failed', {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        error: err instanceof Error ? err.message : String(err),
+      })
     })
 
-    const resultEvent: SSEEvent = {
-      type: 'tool_result',
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      success: result.success,
-      result: result.output,
-      data: {
-        id: toolCall.id,
-        name: toolCall.name,
+    const resultEvent: StreamEvent = {
+      type: MothershipStreamV1EventType.tool,
+      payload: {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        executor: 'sim',
+        mode: 'async',
+        phase: MothershipStreamV1ToolPhase.result,
         success: result.success,
         result: result.output,
+        ...(result.success ? { status: 'success' } : { status: 'error' }),
       },
     }
     await options?.onEvent?.(resultEvent)
@@ -800,22 +746,20 @@ export async function executeToolAndReport(
         if (deleted.length > 0) {
           isDeleteOp = true
           removeChatResources(execContext.chatId, deleted).catch((err) => {
-            logger.warn(
-              appendCopilotLogContext('Failed to remove chat resources after deletion', {
-                messageId: context.messageId,
-              }),
-              {
-                chatId: execContext.chatId,
-                error: err instanceof Error ? err.message : String(err),
-              }
-            )
+            logger.warn('Failed to remove chat resources after deletion', {
+              chatId: execContext.chatId,
+              error: err instanceof Error ? err.message : String(err),
+            })
           })
 
           for (const resource of deleted) {
             if (abortRequested(context, execContext, options)) break
             await options?.onEvent?.({
-              type: 'resource_deleted',
-              resource: { type: resource.type, id: resource.id, title: resource.title },
+              type: MothershipStreamV1EventType.resource,
+              payload: {
+                op: 'remove',
+                resource: { type: resource.type, id: resource.id, title: resource.title },
+              },
             })
           }
         }
@@ -831,22 +775,20 @@ export async function executeToolAndReport(
 
         if (resources.length > 0) {
           persistChatResources(execContext.chatId, resources).catch((err) => {
-            logger.warn(
-              appendCopilotLogContext('Failed to persist chat resources', {
-                messageId: context.messageId,
-              }),
-              {
-                chatId: execContext.chatId,
-                error: err instanceof Error ? err.message : String(err),
-              }
-            )
+            logger.warn('Failed to persist chat resources', {
+              chatId: execContext.chatId,
+              error: err instanceof Error ? err.message : String(err),
+            })
           })
 
           for (const resource of resources) {
             if (abortRequested(context, execContext, options)) break
             await options?.onEvent?.({
-              type: 'resource_added',
-              resource: { type: resource.type, id: resource.id, title: resource.title },
+              type: MothershipStreamV1EventType.resource,
+              payload: {
+                op: 'upsert',
+                resource: { type: resource.type, id: resource.id, title: resource.title },
+              },
             })
           }
         }
@@ -868,22 +810,19 @@ export async function executeToolAndReport(
         result: { cancelled: true },
         error: 'Request aborted during tool execution',
       }).catch(() => {})
-      reportCancelledTool(toolCall, 'Request aborted during tool execution', context.messageId)
+      reportCancelledTool(toolCall, 'Request aborted during tool execution')
       return cancelledCompletion('Request aborted during tool execution')
     }
     toolCall.status = 'error'
     toolCall.error = error instanceof Error ? error.message : String(error)
     toolCall.endTime = Date.now()
 
-    logger.error(
-      appendCopilotLogContext('Tool execution threw', { messageId: context.messageId }),
-      {
-        toolCallId: toolCall.id,
-        toolName: toolCall.name,
-        error: toolCall.error,
-        params: toolCall.params,
-      }
-    )
+    logger.error('Tool execution threw', {
+      toolCallId: toolCall.id,
+      toolName: toolCall.name,
+      error: toolCall.error,
+      params: toolCall.params,
+    })
 
     markToolResultSeen(toolCall.id)
     await completeAsyncToolCall({
@@ -895,36 +834,27 @@ export async function executeToolAndReport(
 
     // Fire-and-forget (same reasoning as above).
     // Pass error as structured data so the Go side can surface it to the LLM.
-    markToolComplete(
-      toolCall.id,
-      toolCall.name,
-      500,
-      toolCall.error,
-      {
-        error: toolCall.error,
-      },
-      context.messageId
-    ).catch((err) => {
-      logger.error(
-        appendCopilotLogContext('markToolComplete fire-and-forget failed', {
-          messageId: context.messageId,
-        }),
-        {
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      )
+    markToolComplete(toolCall.id, toolCall.name, 500, toolCall.error, {
+      error: toolCall.error,
+    }).catch((err) => {
+      logger.error('markToolComplete fire-and-forget failed', {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        error: err instanceof Error ? err.message : String(err),
+      })
     })
 
-    const errorEvent: SSEEvent = {
-      type: 'tool_error',
-      state: 'error',
-      toolCallId: toolCall.id,
-      data: {
-        id: toolCall.id,
-        name: toolCall.name,
+    const errorEvent: StreamEvent = {
+      type: MothershipStreamV1EventType.tool,
+      payload: {
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        executor: 'sim',
+        mode: 'async',
+        phase: MothershipStreamV1ToolPhase.result,
+        status: 'error',
         error: toolCall.error,
+        result: { error: toolCall.error },
       },
     }
     await options?.onEvent?.(errorEvent)
